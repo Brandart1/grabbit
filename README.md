@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo/readme-logo.png" alt="Grabbit logo" width="160"></p>
+
 # Grabbit
 
 An Android app that grabs videos from TikTok, Instagram Reels, YouTube (and other sites yt-dlp supports), including videos without a download button.
