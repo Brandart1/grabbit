@@ -30,7 +30,7 @@ Broadcast stream of maps, one per state change / progress tick:
 ```
 {
   taskId: String,
-  state: "queued" | "running" | "processing" | "done" | "error" | "cancelled",
+  state: "queued" | "fetching" | "running" | "processing" | "done" | "error" | "cancelled",
   progress: double,        // 0..100, -1 if unknown
   etaSeconds: int,         // -1 if unknown
   title: String?,          // video title once known
@@ -41,6 +41,7 @@ Broadcast stream of maps, one per state change / progress tick:
   errorMessage: String?    // raw last line(s) from yt-dlp, for a "details" expander
 }
 ```
+"fetching" = yt-dlp is starting and extracting the video info (before the first `[download]` line).
 "processing" = yt-dlp finished downloading, ffmpeg merging/converting.
 
 ## Formats

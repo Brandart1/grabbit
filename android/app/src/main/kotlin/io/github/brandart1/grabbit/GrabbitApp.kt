@@ -46,6 +46,10 @@ object Storage {
     fun downloadsDir(context: Context): File =
         File(context.filesDir, "downloads").apply { mkdirs() }
 
+    /** yt-dlp's own cache (player JS, solved challenges); kept between downloads. */
+    fun ytdlpCacheDir(context: Context): File =
+        File(context.cacheDir, "yt-dlp").apply { mkdirs() }
+
     fun metaDir(context: Context): File =
         File(context.cacheDir, "task-meta").apply { mkdirs() }
 

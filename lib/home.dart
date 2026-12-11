@@ -1,3 +1,4 @@
+import 'logo.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -82,7 +83,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return Scaffold(
       appBar: AppBar(
         title: const Row(mainAxisSize: MainAxisSize.min, children: [
-          Icon(Icons.cruelty_free, color: carrot),
+          GrabbitLogo(),
           SizedBox(width: 8),
           Text('Grabbit'),
         ]),
@@ -117,6 +118,14 @@ class _GrabPageState extends State<GrabPage> {
   late final DownloadFlow _flow = DownloadFlow(widget.state.downloader, widget.state.store);
   String? _hint;
   bool _expanded = false;
+  // Per-grab choice; null = the default from Settings.
+  VideoFormat? _format;
+  Quality? _quality;
+
+  AppSettings get _choice => widget.state.settings.copyWith(
+        format: _format ?? widget.state.settings.format,
+        quality: _quality ?? widget.state.settings.quality,
+      );
 
   @override
   void dispose() {
@@ -136,7 +145,7 @@ class _GrabPageState extends State<GrabPage> {
       _expanded = false;
     });
     FocusManager.instance.primaryFocus?.unfocus();
-    await _flow.start(url, widget.state.settings);
+    await _flow.start(url, _choice);
     widget.state.reloadHistory();
   }
 
@@ -164,7 +173,9 @@ class _GrabPageState extends State<GrabPage> {
             ),
             onSubmitted: (_) => _grab(),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
+          _formatPicker(context),
+          const SizedBox(height: 16),
           FilledButton.icon(
             onPressed: _flow.isRunning ? null : _grab,
             icon: const Icon(Icons.download),
@@ -177,6 +188,45 @@ class _GrabPageState extends State<GrabPage> {
     );
   }
 
+  Widget _formatPicker(BuildContext context) {
+    final t = Theme.of(context);
+    final c = _choice;
+    final busy = _flow.isRunning;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text('Format', style: t.textTheme.labelLarge),
+      const SizedBox(height: 8),
+      SegmentedButton<VideoFormat>(
+        key: const Key('grab-format'),
+        showSelectedIcon: false,
+        segments: [
+          for (final f in VideoFormat.values)
+            ButtonSegment(
+              value: f,
+              icon: Icon(f.isAudio ? Icons.music_note : Icons.movie),
+              label: Text(f.wire.toUpperCase().replaceAll('WEBM', 'WebM')),
+            ),
+        ],
+        selected: {c.format},
+        onSelectionChanged: busy ? null : (s) => setState(() => _format = s.first),
+      ),
+      if (!c.format.isAudio) ...[
+        const SizedBox(height: 12),
+        Text('Quality', style: t.textTheme.labelLarge),
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, children: [
+          for (final q in Quality.values)
+            ChoiceChip(
+              label: Text(q.label),
+              selected: c.quality == q,
+              onSelected: busy ? null : (_) => setState(() => _quality = q),
+            ),
+        ]),
+      ],
+      const SizedBox(height: 4),
+      Text('Your default is set in Settings.', style: t.textTheme.bodySmall),
+    ]);
+  }
+
   Widget _status(BuildContext context) {
     final t = Theme.of(context);
     switch (_flow.phase) {
@@ -186,7 +236,7 @@ class _GrabPageState extends State<GrabPage> {
           style: t.textTheme.bodyMedium,
         );
       case FlowPhase.running:
-        final indeterminate = _flow.progress < 0 || _flow.state == DownloadState.processing;
+        final indeterminate = _flow.progress < 0 || _flow.state != DownloadState.running;
         return Card(
           child: Padding(
             padding: const EdgeInsets.all(16),

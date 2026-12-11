@@ -202,7 +202,8 @@ class DownloadService : Service() {
         var keepDir = false
         try {
             if (task.cancelled) throw YoutubeDL.CanceledException()
-            task.state = "running"
+            // "fetching" until yt-dlp prints its first [download] line.
+            task.state = "fetching"
             emit(task, force = true)
             updateNotification(force = true)
 
@@ -218,6 +219,12 @@ class DownloadService : Service() {
                     "--no-mtime",
                     "--restrict-filenames",
                     "--socket-timeout", "30",
+                    // Without --cache-dir youtubedl-android adds --no-cache-dir, so yt-dlp
+                    // would fetch YouTube's player JS and re-solve its challenges (in QuickJS)
+                    // on every run. A persistent cache makes repeat downloads start much faster.
+                    "--cache-dir", Storage.ytdlpCacheDir(this).absolutePath,
+                    // Download fragmented formats (HLS/DASH) 4 fragments at a time.
+                    "--concurrent-fragments", "4",
                     "--retries", "3",
                     "-P", dir.absolutePath,
                     // Title (cut to 60 bytes) plus id, so the name is never empty.
@@ -412,6 +419,7 @@ class DownloadService : Service() {
         }
         val status = when (task.state) {
             "queued" -> "Waiting…"
+            "fetching" -> "Getting video info…"
             "processing" -> "Processing…"
             else -> if (task.progress >= 0) "Downloading ${task.progress.toInt()} %" else "Downloading…"
         }

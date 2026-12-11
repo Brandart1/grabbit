@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 /// Download lifecycle states, as sent by the native side.
 enum DownloadState {
   queued,
+  fetching,
   running,
   processing,
   done,

@@ -1,3 +1,4 @@
+import 'logo.dart';
 import 'package:flutter/material.dart';
 
 import 'download_flow.dart';
@@ -138,7 +139,7 @@ class _ShareDialogState extends State<ShareDialog> {
     final t = Theme.of(context);
     final header = Row(
       children: [
-        const Icon(Icons.cruelty_free, color: carrot),
+        const GrabbitLogo(),
         const SizedBox(width: 8),
         Text('Grabbit', style: t.textTheme.titleMedium),
       ],
@@ -191,7 +192,7 @@ class _ShareDialogState extends State<ShareDialog> {
       ]);
     }
 
-    final indeterminate = flow.progress < 0 || flow.state == DownloadState.processing;
+    final indeterminate = flow.progress < 0 || flow.state != DownloadState.running;
     return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
       header,
       if (flow.title != null) ...[

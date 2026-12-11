@@ -58,8 +58,11 @@ class DownloadFlow extends ChangeNotifier {
     _sub = downloader.events.listen(_onEvent);
 
     try {
-      // Don't block on a denial; the download works without notifications.
-      await downloader.requestNotificationPermission().catchError((_) => false);
+      // Don't wait for the permission prompt (or a denial): the download
+      // works without notifications and should start right away.
+      unawaited(downloader
+          .requestNotificationPermission()
+          .then<void>((_) {}, onError: (Object _) {}));
       final id = await downloader.startDownload(
         url: url,
         format: settings.wireFormat,
@@ -151,6 +154,8 @@ class DownloadFlow extends ChangeNotifier {
   /// Human status line for the progress UI.
   String get statusText {
     switch (state) {
+      case DownloadState.fetching:
+        return 'Getting video info…';
       case DownloadState.processing:
         return 'Processing…';
       case DownloadState.done:
