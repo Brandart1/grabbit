@@ -1,0 +1,42 @@
+# Share Saver — project brief for Claude
+
+Working title; the name can still change (app name, package id, folder).
+This project is separate from better-betteruntis. Don't mix their notes, memory or rules.
+
+## Goal
+An Android app that videos can be shared into from TikTok, Instagram (Reels) and YouTube (Shorts and normal videos), including videos without a download button. It's similar in purpose to web tools like ssstik.io, but runs as an app.
+
+## Required behaviour
+1. **Share target:** it appears in the Android share sheet for links (`ACTION_SEND`, `text/plain`) from the TikTok, Instagram and YouTube apps and browsers.
+2. **Sharing a link:**
+   - The app comes up as a small overlay or dialog-style activity, not the full app.
+   - It extracts the URL from the shared text, then downloads the video in the **default format** with a progress indicator and cancel.
+   - **Right after the download it opens the Android share sheet** (`ACTION_SEND` with the file via a `FileProvider` content URI and the correct MIME type) so the file can be sent on (WhatsApp, Telegram, gallery …).
+   - Then it closes.
+3. **Opening the app normally:**
+   - Settings: default format (e.g. MP4 / WebM / MOV-compatible / audio only M4A/MP3, plus quality: best / 1080p / 720p / smallest).
+   - Whether to also keep a copy in the gallery or Downloads folder.
+   - Optionally a paste-a-link field and a short history of downloads.
+4. **Errors** (private video, unsupported site, no network) are shown as a clear message, not a crash.
+5. **Licence and privacy:** GPLv3, no ads, no analytics or trackers, no account. Downloads go directly from the device to the site, with no own server.
+
+## Technical direction (proposal, to confirm with the user)
+- **Downloader:** yt-dlp (it covers TikTok, Instagram and YouTube and is maintained) via the library `youtubedl-android` (JunkFood02/yausername). It bundles Python, yt-dlp and ffmpeg for Android and can update yt-dlp at runtime. Sites change often, so **a yt-dlp self-update in the app is essential**. Format conversion or merging (e.g. YouTube's separate video and audio streams to MP4) needs its ffmpeg module.
+- **UI:** native Kotlin + Jetpack Compose is the natural fit, since the downloader is an Android library. Flutter (which the user knows from better-betteruntis) would need a platform channel around it, so it is not the first choice. Decide in the first session.
+- **Prior art:** Seal (GPLv3, Kotlin, yt-dlp) is an existing app close to this. Its code can be read for how it uses youtubedl-android. Don't copy its name, branding or look, and attribute any code reused under GPLv3.
+- **Constraints:** minSdk around 24. Mind APK size (Python + ffmpeg are large; consider per-ABI splits). Downloads must run in a foreground service so they survive the activity being backgrounded.
+- **Instagram and TikTok** sometimes need cookies or a login for some posts. Start without them and note it as a later option.
+
+## Environment (this machine)
+- Debian 13 LXC: JDK 21 at /usr/bin/java, Android SDK at /opt/android-sdk (platform 36, build-tools 36.0.0), Flutter at /opt/flutter if needed.
+- In non-interactive shells, export `ANDROID_HOME=/opt/android-sdk TAR_OPTIONS=--no-same-owner` explicitly.
+- No Android device or emulator is attached here. The user tests APKs on their phone, so builds must produce an installable APK.
+
+## Workflow expectations (user preferences)
+- Keep the user's personal data private.
+- Prefer maintained packages over hand-rolled code.
+- Commit and push only when the user asks or a git remote is set up. There is no remote yet; the GitHub repo is created by the user or on the user's say-so.
+- Keep signing keys outside the repo.
+
+## Status
+Only this brief, README, LICENSE (GPLv3) and .gitignore exist. Nothing is built yet. First step: confirm the UI stack and the name with the user, then scaffold the Gradle project.

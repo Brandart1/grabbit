@@ -1,0 +1,16 @@
+# Android / Gradle
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+# Signing (keys live outside the repo)
+*.jks
+*.keystore
+keystore.properties
+# Flutter (if chosen)
+.dart_tool/
+.flutter-plugins*
