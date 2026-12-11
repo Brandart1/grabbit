@@ -44,11 +44,7 @@ An Android app that videos can be shared into from TikTok, Instagram (Reels) and
 ## Releases
 Same scheme as better-betteruntis: tag `vX.Y.Z[-alpha.N|-beta]`, X.Y.Z must equal the pubspec version, notes in `.github/release-notes/<tag>.md` with `## New in this release` (keep `next.md` up to date with every pushed change). `release.yml` builds signed per-ABI APKs `grabbit-<tag>-<abi>.apk`; alphas are pre-releases. The in-app updater (ported from better-betteruntis, `lib/app_update.dart` etc.) picks the asset for the device ABI and needs GitHub's SHA-256 `digest`. Release key: /root/grabbit-keys/ (outside the repo, also in the repo's Actions secrets).
 
-## Status (2026-12-11)
-First full implementation builds (release arm64 APK ≈ 66 MB). Not yet tested on a device.
-Riskiest untested parts, check these first on the phone:
-1. The translucent share dialog over the source app (ShareActivity: singleTask, own taskAffinity).
-2. The share sheet surviving `finishAndRemoveTask` right after `shareFile`. If it vanishes, try a plain `finish()` in `ShareActivity.close()`.
-3. Output-file detection via `--print-to-file`, and the format selectors, against real TikTok, Instagram and YouTube links.
-4. Error-code mapping (substring based); the foreground service on Android 14/15.
-R8/minify is off (youtubedl-android ships no keep rules).
+## Status
+- 2026-12-11: v0.1.0-alpha.1 and alpha.2 released; the user tested alpha.2 on their phone and reported that everything works (sharing, real links, in-app update).
+- 2026-12-11: v1.0.0 released as the first stable version.
+R8/minify is off (youtubedl-android ships no keep rules). Possible next steps: cookies/login for Instagram and TikTok, translations.
