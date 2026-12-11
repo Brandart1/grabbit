@@ -1,12 +1,13 @@
-# Share Saver (working title)
+# Grabbit
 
-An Android app that saves videos from TikTok, Instagram Reels, YouTube (and similar sites) that have no download option.
+An Android app that grabs videos from TikTok, Instagram Reels, YouTube (and other sites yt-dlp supports), including videos without a download button.
 
-Share a video from its app → Share Saver opens, downloads it in your default format, then immediately opens the Android share sheet with the downloaded file.
+Share a video from its app → Grabbit pops up, downloads it in your default format, then immediately opens the Android share sheet with the file.
 
-- Free and open source (GPLv3), no ads, no tracking, no account.
-- Default format is set once in the app's settings.
+- Free and open source (GPLv3), no ads, no tracking, no account, no server of its own.
+- Default format and quality are set once in the app's settings.
+- Powered by [yt-dlp](https://github.com/yt-dlp/yt-dlp) via [youtubedl-android](https://github.com/yausername/youtubedl-android); yt-dlp updates itself in the app.
 
-Status: not started yet. See CLAUDE.md for the plan.
+Status: early development.
 
 License: GNU General Public License v3.0 (see LICENSE).
