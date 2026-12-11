@@ -1,0 +1,455 @@
+package io.github.brandart1.grabbit
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+/**
+ * Foreground service (type dataSync) that runs the yt-dlp downloads, shows a
+ * progress notification with a cancel action and reports to [ProgressBus].
+ * Usage of youtubedl-android follows its README and Seal
+ * (github.com/JunkFood02/Seal, GPLv3) as reference; no code was copied.
+ */
+class DownloadService : Service() {
+
+    private class Task(
+        val id: String,
+        val url: String,
+        val format: String,
+        val quality: String,
+        val keepCopy: Boolean,
+    ) {
+        @Volatile var cancelled = false
+        @Volatile var state = "queued"
+        @Volatile var progress = -1.0
+        @Volatile var eta = -1
+        @Volatile var title: String? = null
+        var lastEmit = 0L
+    }
+
+    companion object {
+        private const val TAG = "GrabbitDownload"
+        private const val CHANNEL_ID = "downloads"
+        private const val NOTIFICATION_ID = 1
+        private const val ACTION_RUN = "io.github.brandart1.grabbit.RUN"
+        private const val ACTION_CANCEL = "io.github.brandart1.grabbit.CANCEL"
+        private const val EXTRA_TASK_ID = "taskId"
+
+        private val tasks = ConcurrentHashMap<String, Task>()
+        private val order = java.util.Collections.synchronizedList(mutableListOf<String>())
+        private val workers = Executors.newFixedThreadPool(2)
+        private val main = Handler(Looper.getMainLooper())
+
+        fun isActive(taskId: String) = tasks.containsKey(taskId)
+
+        /** Main thread. Registers the task, emits "queued" and starts the service. */
+        fun start(
+            context: Context,
+            url: String,
+            format: String,
+            quality: String,
+            keepCopy: Boolean,
+        ): String {
+            val task = Task(UUID.randomUUID().toString(), url, format, quality, keepCopy)
+            tasks[task.id] = task
+            order.add(task.id)
+            emit(task, force = true)
+            val intent = Intent(context, DownloadService::class.java)
+                .setAction(ACTION_RUN)
+                .putExtra(EXTRA_TASK_ID, task.id)
+            try {
+                ContextCompat.startForegroundService(context.applicationContext, intent)
+            } catch (e: Exception) {
+                // e.g. ForegroundServiceStartNotAllowedException when not in the foreground.
+                finishTask(task)
+                emit(task, force = true, state = "error", errorCode = "unknown",
+                    errorMessage = "Could not start the download service: ${e.message}")
+            }
+            return task.id
+        }
+
+        fun cancel(taskId: String) {
+            val task = tasks[taskId] ?: return
+            task.cancelled = true
+            // Kills the yt-dlp process if it is running; execute() then throws CanceledException.
+            Ytdl.io.execute { runCatching { YoutubeDL.getInstance().destroyProcessById(taskId) } }
+        }
+
+        private fun finishTask(task: Task) {
+            tasks.remove(task.id)
+            order.remove(task.id)
+        }
+
+        private fun emit(
+            task: Task,
+            force: Boolean = false,
+            state: String = task.state,
+            filePath: String? = null,
+            mimeType: String? = null,
+            savedUri: String? = null,
+            errorCode: String? = null,
+            errorMessage: String? = null,
+        ) {
+            val now = SystemClock.elapsedRealtime()
+            if (!force && now - task.lastEmit < 250) return
+            task.lastEmit = now
+            ProgressBus.emit(
+                mapOf(
+                    "taskId" to task.id,
+                    "state" to state,
+                    "progress" to task.progress,
+                    "etaSeconds" to task.eta,
+                    "title" to task.title,
+                    "filePath" to filePath,
+                    "mimeType" to mimeType,
+                    "savedUri" to savedUri,
+                    "errorCode" to errorCode,
+                    "errorMessage" to errorMessage,
+                )
+            )
+        }
+    }
+
+    private val notificationManager by lazy {
+        getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    }
+    private var lastNotification = 0L
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            notificationManager.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Downloads", NotificationManager.IMPORTANCE_LOW)
+                    .apply { setShowBadge(false) }
+            )
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_CANCEL -> {
+                intent.getStringExtra(EXTRA_TASK_ID)?.let(::cancel)
+                if (tasks.isEmpty()) stopNow()
+            }
+            ACTION_RUN -> {
+                // Must be called within a few seconds of startForegroundService().
+                val foreground = runCatching {
+                    ServiceCompat.startForeground(
+                        this, NOTIFICATION_ID, buildNotification(),
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0,
+                    )
+                }
+                val task = intent.getStringExtra(EXTRA_TASK_ID)?.let { tasks[it] }
+                if (foreground.isFailure) {
+                    Log.e(TAG, "startForeground failed", foreground.exceptionOrNull())
+                }
+                if (task != null) workers.execute { run(task) } else if (tasks.isEmpty()) stopNow()
+            }
+            else -> if (tasks.isEmpty()) stopNow()
+        }
+        return START_NOT_STICKY
+    }
+
+    /** Android 15+: dataSync services are limited to 6 hours per day. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        tasks.keys.toList().forEach(::cancel)
+        stopNow()
+    }
+
+    private fun stopNow() {
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    // ---- download -------------------------------------------------------------------------
+
+    private fun run(task: Task) {
+        val dir = File(Storage.downloadsDir(this), task.id)
+        val meta = File(Storage.metaDir(this), task.id)
+        val titleFile = File(meta, "title.txt")
+        val pathFile = File(meta, "path.txt")
+        var keepDir = false
+        try {
+            if (task.cancelled) throw YoutubeDL.CanceledException()
+            task.state = "running"
+            emit(task, force = true)
+            updateNotification(force = true)
+
+            Ytdl.ensureInit(this)
+            if (task.cancelled) throw YoutubeDL.CanceledException()
+            dir.mkdirs()
+            meta.mkdirs()
+
+            val request = YoutubeDLRequest(task.url)
+            request.addCommands(
+                listOf(
+                    "--no-playlist",
+                    "--no-mtime",
+                    "--restrict-filenames",
+                    "--socket-timeout", "30",
+                    "--retries", "3",
+                    "-P", dir.absolutePath,
+                    // Title (cut to 60 bytes) plus id, so the name is never empty.
+                    "-o", "%(title).60B_%(id).24B.%(ext)s",
+                    // Unlike --print these do not switch yt-dlp to quiet/simulate mode.
+                    "--print-to-file", "before_dl:%(title)s", titleFile.absolutePath,
+                    "--print-to-file", "after_move:%(filepath)s", pathFile.absolutePath,
+                ) + Formats.args(task.format, task.quality)
+            )
+
+            YoutubeDL.getInstance().execute(request, task.id) { progress, eta, line ->
+                onOutput(task, progress, eta, line, titleFile)
+            }
+            if (task.cancelled) throw YoutubeDL.CanceledException()
+            readTitle(task, titleFile)
+
+            val file = resolveOutput(dir, pathFile)
+                ?: throw IllegalStateException("yt-dlp finished without an output file")
+            val mime = Formats.mimeFor(file)
+
+            task.state = "processing"
+            var savedUri: String? = null
+            if (task.keepCopy) {
+                emit(task, force = true)
+                savedUri = runCatching { copyToGallery(file, mime) }
+                    .onFailure { Log.e(TAG, "gallery copy failed", it) }
+                    .getOrNull()
+            }
+
+            keepDir = true
+            task.state = "done"
+            task.progress = 100.0
+            task.eta = 0
+            finishTask(task)
+            emit(task, force = true, filePath = file.absolutePath, mimeType = mime,
+                savedUri = savedUri)
+            if (!ProgressBus.hasListeners) notifyResult(task, "Download finished")
+        } catch (e: YoutubeDL.CanceledException) {
+            reportCancelled(task)
+        } catch (e: InterruptedException) {
+            reportCancelled(task)
+        } catch (e: Throwable) {
+            if (task.cancelled) {
+                reportCancelled(task)
+            } else {
+                Log.e(TAG, "download failed", e)
+                val raw = e.message ?: e.javaClass.simpleName
+                val code = when {
+                    !isOnline() -> "network"
+                    else -> Errors.code(raw)
+                }
+                task.state = "error"
+                finishTask(task)
+                emit(task, force = true, errorCode = code, errorMessage = Errors.details(raw))
+                if (!ProgressBus.hasListeners) notifyResult(task, "Download failed")
+            }
+        } finally {
+            finishTask(task)
+            meta.deleteRecursively()
+            if (!keepDir) dir.deleteRecursively()
+            // On the main thread, like start(): no new task can slip in between the
+            // emptiness check and stopSelf().
+            main.post { if (tasks.isEmpty()) stopNow() else updateNotification(force = true) }
+        }
+    }
+
+    private fun reportCancelled(task: Task) {
+        task.state = "cancelled"
+        finishTask(task)
+        emit(task, force = true, errorCode = "cancelled")
+    }
+
+    private fun onOutput(task: Task, progress: Float, eta: Long, line: String, titleFile: File) {
+        if (task.title == null) readTitle(task, titleFile)
+        val previous = task.state
+        val trimmed = line.trim()
+        when {
+            trimmed.startsWith("[Merger]") || trimmed.startsWith("[ExtractAudio]") ||
+                trimmed.startsWith("[VideoRemuxer]") || trimmed.startsWith("[VideoConvertor]") ||
+                trimmed.startsWith("[Fixup") || trimmed.startsWith("[Metadata]") ->
+                task.state = "processing"
+            trimmed.startsWith("[download]") -> task.state = "running"
+        }
+        if (task.state == "running") {
+            task.progress = if (progress in 0f..100f) progress.toDouble() else -1.0
+            task.eta = if (eta >= 0) eta.toInt() else -1
+        } else {
+            task.eta = -1
+        }
+        emit(task, force = previous != task.state)
+        updateNotification(force = previous != task.state)
+    }
+
+    private fun readTitle(task: Task, titleFile: File) {
+        if (task.title != null || !titleFile.isFile) return
+        val title = runCatching { titleFile.readLines().firstOrNull()?.trim() }.getOrNull()
+        if (!title.isNullOrEmpty() && title != "NA") task.title = title
+    }
+
+    /** The path yt-dlp reported after its last move, else the biggest finished file in [dir]. */
+    private fun resolveOutput(dir: File, pathFile: File): File? {
+        val reported = runCatching {
+            pathFile.readLines().lastOrNull { it.isNotBlank() }?.trim()?.let(::File)
+        }.getOrNull()
+        if (reported != null && reported.isFile && reported.length() > 0) return reported
+        return dir.listFiles()
+            ?.filter { it.isFile && it.length() > 0 && it.extension !in setOf("part", "ytdl", "tmp") }
+            ?.maxByOrNull { it.length() }
+    }
+
+    private fun isOnline(): Boolean = runCatching {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) cm.activeNetwork != null
+        else @Suppress("DEPRECATION") (cm.activeNetworkInfo?.isConnected == true)
+    }.getOrDefault(true)
+
+    // ---- gallery copy ---------------------------------------------------------------------
+
+    /**
+     * Copies into Movies/Grabbit (video) or Music/Grabbit (audio) and returns the uri.
+     * API 29+: MediaStore, no permission. API 24–28: direct file copy, which needs
+     * WRITE_EXTERNAL_STORAGE (requested by the activity); returns null when it was declined.
+     */
+    private fun copyToGallery(file: File, mime: String): String? {
+        val audio = mime.startsWith("audio/")
+        val folder = (if (audio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection =
+                if (audio) MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                else MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/Grabbit")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(collection, values)
+                ?: throw IllegalStateException("MediaStore insert failed")
+            try {
+                contentResolver.openOutputStream(uri)!!.use { out ->
+                    file.inputStream().use { it.copyTo(out, 1 shl 16) }
+                }
+                contentResolver.update(
+                    uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null, null,
+                )
+            } catch (e: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw e
+            }
+            return uri.toString()
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.w(TAG, "storage permission declined; skipping gallery copy")
+            return null
+        }
+        @Suppress("DEPRECATION")
+        val targetDir = File(Environment.getExternalStoragePublicDirectory(folder), "Grabbit")
+        targetDir.mkdirs()
+        val target = File(targetDir, file.name)
+        file.copyTo(target, overwrite = true)
+        MediaScannerConnection.scanFile(this, arrayOf(target.absolutePath), arrayOf(mime), null)
+        return Uri.fromFile(target).toString()
+    }
+
+    // ---- notifications --------------------------------------------------------------------
+
+    private fun pendingFlags() =
+        PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+
+    private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
+        this, 0,
+        Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        pendingFlags(),
+    )
+
+    private fun buildNotification(): Notification {
+        val ids = synchronized(order) { order.toList() }
+        val task = ids.firstNotNullOfOrNull { tasks[it] }
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setContentIntent(openAppIntent())
+        if (task == null) {
+            return builder.setContentTitle("Grabbit").setProgress(0, 0, true).build()
+        }
+        val status = when (task.state) {
+            "queued" -> "Waiting…"
+            "processing" -> "Processing…"
+            else -> if (task.progress >= 0) "Downloading ${task.progress.toInt()} %" else "Downloading…"
+        }
+        val others = ids.size - 1
+        val indeterminate = task.state != "running" || task.progress < 0
+        val cancelIntent = PendingIntent.getService(
+            this, task.id.hashCode(),
+            Intent(this, DownloadService::class.java)
+                .setAction(ACTION_CANCEL)
+                .putExtra(EXTRA_TASK_ID, task.id),
+            pendingFlags(),
+        )
+        return builder
+            .setContentTitle(task.title ?: "Grabbit")
+            .setContentText(if (others > 0) "$status  (+$others more)" else status)
+            .setProgress(100, task.progress.toInt().coerceIn(0, 100), indeterminate)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelIntent)
+            .build()
+    }
+
+    @Synchronized
+    private fun updateNotification(force: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastNotification < 700) return
+        lastNotification = now
+        if (tasks.isEmpty()) return
+        runCatching { notificationManager.notify(NOTIFICATION_ID, buildNotification()) }
+    }
+
+    /** Shown only when no Flutter UI is listening (e.g. the share dialog was closed). */
+    private fun notifyResult(task: Task, text: String) {
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(task.title ?: "Grabbit")
+            .setContentText(text)
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent())
+            .build()
+        runCatching { notificationManager.notify(task.id.hashCode(), notification) }
+    }
+}

@@ -1,8 +1,23 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+// Release signing: android/key.properties (local, git-ignored) or the
+// ANDROID_KEYSTORE_* environment variables (CI). Falls back to the debug key.
+// key.properties keys: storeFile, storePassword, keyAlias, keyPassword.
+val keyProps = Properties().apply {
+    val f = rootProject.file("key.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+fun signingValue(prop: String, env: String): String? =
+    keyProps.getProperty(prop) ?: System.getenv(env)?.takeIf { it.isNotEmpty() }
+val releaseStoreFile = signingValue("storeFile", "ANDROID_KEYSTORE_PATH")
+
+val youtubedlAndroid = "0.18.1"
 
 android {
     namespace = "io.github.brandart1.grabbit"
@@ -15,25 +30,51 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "io.github.brandart1.grabbit"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = flutter.minSdkVersion
+        minSdk = 24
         targetSdk = flutter.targetSdkVersion
-        // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
-        // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
-        // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
-        // flag during build.
+        // With split APKs Flutter adds 1000 * ABI_VERSION to the version code.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // No ndk.abiFilters here: Flutter sets them (arm64-v8a, armeabi-v7a, x86_64)
+        // for fat builds and configures ABI splits itself for --split-per-abi.
+        // Setting both would conflict.
+    }
+
+    signingConfigs {
+        if (releaseStoreFile != null) {
+            create("release") {
+                storeFile = file(releaseStoreFile)
+                storePassword = signingValue("storePassword", "ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = signingValue("keyAlias", "ANDROID_KEY_ALIAS")
+                keyPassword = signingValue("keyPassword", "ANDROID_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (releaseStoreFile != null) {
+                signingConfigs.getByName("release")
+            } else {
+                // No release key available: debug key, so the APK is still installable.
+                signingConfigs.getByName("debug")
+            }
+            // youtubedl-android ships no R8 rules and loads Python/ffmpeg through
+            // JNI and reflection; code shrinking is off until rules are tested on a device.
+            isMinifyEnabled = false
+            isShrinkResources = false
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // youtubedl-android executes libpython.so / libffmpeg.so etc. from
+            // nativeLibraryDir, so the libraries must be extracted at install time
+            // (this sets android:extractNativeLibs="true").
+            useLegacyPackaging = true
+            // These are zip archives named .so so that they get extracted; they cannot be stripped.
+            keepDebugSymbols += "**/*.zip.so"
         }
     }
 }
@@ -46,4 +87,10 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    implementation("io.github.junkfood02.youtubedl-android:library:$youtubedlAndroid")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid")
+    implementation("androidx.core:core-ktx:1.15.0")
 }

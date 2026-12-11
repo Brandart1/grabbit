@@ -41,5 +41,11 @@ An Android app that videos can be shared into from TikTok, Instagram (Reels) and
 ## Build
 `export ANDROID_HOME=/opt/android-sdk TAR_OPTIONS=--no-same-owner; /opt/flutter/bin/flutter build apk --split-per-abi` (the user's phone is most likely arm64-v8a).
 
-## Status
-Flutter project scaffolded 2026-12-11. First implementation in progress.
+## Status (2026-12-11)
+First full implementation builds (release arm64 APK ≈ 66 MB). Not yet tested on a device.
+Riskiest untested parts, check these first on the phone:
+1. The translucent share dialog over the source app (ShareActivity: singleTask, own taskAffinity).
+2. The share sheet surviving `finishAndRemoveTask` right after `shareFile`. If it vanishes, try a plain `finish()` in `ShareActivity.close()`.
+3. Output-file detection via `--print-to-file`, and the format selectors, against real TikTok, Instagram and YouTube links.
+4. Error-code mapping (substring based); the foreground service on Android 14/15.
+R8/minify is off (youtubedl-android ships no keep rules).

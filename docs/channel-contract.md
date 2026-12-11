@@ -47,3 +47,12 @@ Broadcast stream of maps, one per state change / progress tick:
 - webm: best webm.
 - m4a / mp3: audio only, extract audio (`-x --audio-format`).
 - quality caps height (`best` = no cap, `smallest` = worst video that still has audio).
+
+## Implementation notes (native, 2026-12-11)
+- webm is real webm only where the site offers it (YouTube). Otherwise the file is the site's native container, so `mimeType` and the extension follow the actual file.
+- Files are in `filesDir/downloads/<taskId>/…` with ASCII-only names and are deleted after 7 days.
+- A new EventChannel listener gets the latest event of each unfinished task replayed.
+- For video+audio downloads, `progress` runs 0→100 once per stream, then `processing`.
+- Extra PlatformException codes: `bad_args`, `file_missing`, `no_app`, `native_error`.
+- keepCopy on Android 7–9 asks for WRITE_EXTERNAL_STORAGE. If denied, or if the copy fails, `done` arrives with `savedUri: null` (not an error).
+- If no Flutter UI is listening when a download ends, a notification is posted.
