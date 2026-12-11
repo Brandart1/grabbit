@@ -1,17 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="1024" height="1024">
-  <defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="108" height="108">
-    <rect width="108" height="108" fill="#000"/>
-    <g fill="#fff">
-      <ellipse cx="41" cy="40" rx="8.5" ry="19.5" transform="rotate(-10 41 40)"/>
-      <ellipse cx="67" cy="40" rx="8.5" ry="19.5" transform="rotate(10 67 40)"/>
-      <ellipse cx="54" cy="67" rx="26" ry="20"/>
-    </g>
-    <g fill="#000">
-      <ellipse cx="41" cy="41" rx="3.8" ry="13" transform="rotate(-10 41 40)"/>
-      <ellipse cx="67" cy="41" rx="3.8" ry="13" transform="rotate(10 67 40)"/>
-      <circle cx="42.5" cy="65" r="3.4"/><circle cx="65.5" cy="65" r="3.4"/>
-      <path d="M50.2 70.2h7.6L54 76.4z" stroke="#000" stroke-width="2" stroke-linejoin="round"/>
-    </g>
-  </mask></defs>
-  <rect width="108" height="108" fill="#000" mask="url(#m)"/>
+  <defs>
+    <mask id="gap" maskUnits="userSpaceOnUse" x="-50" y="-50" width="200" height="200">
+      <rect x="-50" y="-50" width="200" height="200" fill="#fff"/>
+      <path d="M-4.5 9 C-6 -10 -5.5 -26 -3.5 -35 C-2.3 -41.5 0.5 -44 2.3 -44 C4.2 -44 6.6 -41.5 7.2 -35 C8 -26 6.8 -10 4.5 9 Z" transform="translate(53 45) rotate(17)" fill="#000" stroke="#000" stroke-width="4.0" stroke-linejoin="round"/>
+    </mask>
+    <mask id="eye" maskUnits="userSpaceOnUse" x="-50" y="-50" width="200" height="200">
+      <rect x="-50" y="-50" width="200" height="200" fill="#fff"/>
+      <circle cx="41" cy="56" r="3.5" fill="#000"/><circle cx="40.0" cy="55.0" r="0.85" fill="#fff"/><circle cx="60.9" cy="43.3" r="1.0" fill="#000"/>
+    </mask>
+  </defs>
+  <g transform="translate(54.000 54.000) scale(0.7330) translate(-54.750 -44.950)"><g mask="url(#eye)" fill="#000000">
+    <g mask="url(#gap)"><path d="M-4.5 9 C-6 -10 -5.5 -26 -3.5 -35 C-2.3 -41.5 0.5 -44 2.3 -44 C4.2 -44 6.6 -41.5 7.2 -35 C8 -26 6.8 -10 4.5 9 Z" transform="translate(63.5 49) rotate(26) scale(0.95)"/></g>
+    <path d="M-4.5 9 C-6 -10 -5.5 -26 -3.5 -35 C-2.3 -41.5 0.5 -44 2.3 -44 C4.2 -44 6.6 -41.5 7.2 -35 C8 -26 6.8 -10 4.5 9 Z" transform="translate(53 45) rotate(17)"/>
+    <path d="M24 60 C24 56.5 26.5 54 30.5 52.5 C35 50.8 37.5 44.5 45 42 C50 40.3 56 40.8 61 43.5 C67 46.8 71 53 72 60 C72.8 65.5 74.5 70 77.5 74.5 C79.8 78 79.3 81.6 76 83.2 C69.5 86.3 60 87 53 85.8 C50.5 85.4 48.8 84.4 47.5 82.5 C45.5 79.5 41 78 37 76.6 C33 75.2 30 74 27.8 71.5 C26.2 69.8 25.6 68 26 66.5 C26.3 65.3 24 63.5 24 60 Z"/>
+  </g></g>
 </svg>
