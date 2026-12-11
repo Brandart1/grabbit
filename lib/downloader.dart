@@ -29,6 +29,8 @@ class DownloadEvent {
     this.filePath,
     this.mimeType,
     this.savedUri,
+    this.copyError,
+    this.notified = false,
     this.errorCode,
     this.errorMessage,
   });
@@ -41,6 +43,13 @@ class DownloadEvent {
   final String? filePath;
   final String? mimeType;
   final String? savedUri;
+
+  /// On done: why the "keep a copy" copy is missing, null if it isn't.
+  final String? copyError;
+
+  /// On done/error: the native side posted a notification because the UI that
+  /// started the download wasn't on screen. Don't open the share sheet then.
+  final bool notified;
   final String? errorCode;
   final String? errorMessage;
 
@@ -53,15 +62,53 @@ class DownloadEvent {
         filePath: m['filePath'] as String?,
         mimeType: m['mimeType'] as String?,
         savedUri: m['savedUri'] as String?,
+        copyError: m['copyError'] as String?,
+        notified: (m['notified'] as bool?) ?? false,
         errorCode: m['errorCode'] as String?,
         errorMessage: m['errorMessage'] as String?,
       );
 }
 
+/// What the share pop-up was opened with (`getShareTask`).
+class ShareTask {
+  const ShareTask({this.url, this.taskId, this.event});
+
+  /// The link found in the shared text; null if there was none.
+  final String? url;
+
+  /// The download the native side already started for [url]; null if Dart has
+  /// to start it.
+  final String? taskId;
+
+  /// The newest event of that download when asked (it may already be over).
+  final DownloadEvent? event;
+
+  static ShareTask? fromMap(Map<dynamic, dynamic>? m) {
+    if (m == null) return null;
+    final event = m['event'];
+    return ShareTask(
+      url: m['url'] as String?,
+      taskId: m['taskId'] as String?,
+      event: event is Map ? DownloadEvent.fromMap(event) : null,
+    );
+  }
+}
+
+/// Thrown by [Downloader.updateYtDlp] while a download is running.
+class YtDlpBusyException implements Exception {
+  const YtDlpBusyException();
+}
+
 /// Dart side of the native downloader. Abstract so tests can fake it.
 abstract class Downloader {
   Stream<DownloadEvent> get events;
-  Future<String?> getSharedText();
+
+  /// The share pop-up's link and its natively started download; null when this
+  /// isn't a share launch.
+  Future<ShareTask?> getShareTask();
+
+  /// Called when a new link was shared into the pop-up that is already open.
+  set onShareChanged(void Function()? callback);
   Future<String> startDownload({
     required String url,
     required String format,
@@ -73,8 +120,21 @@ abstract class Downloader {
   Future<void> openFile(String path, String mimeType);
   Future<bool> fileExists(String path);
 
-  /// Returns "updated" or "up_to_date"; throws on failure.
+  /// The history as JSON (see `HistoryEntry.decodeList`), newest first.
+  Future<String> getHistory();
+
+  /// Removes the entry of the file at [path]; returns the new history JSON.
+  Future<String> removeHistory(String path);
+
+  /// A short system toast (visible over the share sheet).
+  Future<void> showToast(String message);
+
+  /// Returns "updated" or "up_to_date"; throws on failure
+  /// ([YtDlpBusyException] while a download is running).
   Future<String> updateYtDlp();
+
+  /// The once-a-day update; does nothing unless it is due.
+  Future<void> autoUpdateYtDlp();
   Future<String?> getYtDlpVersion();
   Future<bool> requestNotificationPermission();
 
@@ -95,8 +155,21 @@ class ChannelDownloader implements Downloader {
       .where((e) => e is Map)
       .map((e) => DownloadEvent.fromMap(e as Map));
 
+  void Function()? _onShareChanged;
+
   @override
-  Future<String?> getSharedText() => _method.invokeMethod<String>('getSharedText');
+  Future<ShareTask?> getShareTask() async =>
+      ShareTask.fromMap(await _method.invokeMapMethod<dynamic, dynamic>('getShareTask'));
+
+  @override
+  set onShareChanged(void Function()? callback) {
+    _onShareChanged = callback;
+    _method.setMethodCallHandler(callback == null
+        ? null
+        : (call) async {
+            if (call.method == 'shareChanged') _onShareChanged?.call();
+          });
+  }
 
   @override
   Future<String> startDownload({
@@ -131,8 +204,28 @@ class ChannelDownloader implements Downloader {
       (await _method.invokeMethod<bool>('fileExists', {'path': path})) ?? false;
 
   @override
-  Future<String> updateYtDlp() async =>
-      (await _method.invokeMethod<String>('updateYtDlp')) ?? 'up_to_date';
+  Future<String> getHistory() async => (await _method.invokeMethod<String>('getHistory')) ?? '[]';
+
+  @override
+  Future<String> removeHistory(String path) async =>
+      (await _method.invokeMethod<String>('removeHistory', {'path': path})) ?? '[]';
+
+  @override
+  Future<void> showToast(String message) =>
+      _method.invokeMethod('showToast', {'message': message});
+
+  @override
+  Future<String> updateYtDlp() async {
+    try {
+      return (await _method.invokeMethod<String>('updateYtDlp')) ?? 'up_to_date';
+    } on PlatformException catch (e) {
+      if (e.code == 'busy') throw const YtDlpBusyException();
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> autoUpdateYtDlp() => _method.invokeMethod('autoUpdateYtDlp');
 
   @override
   Future<String?> getYtDlpVersion() => _method.invokeMethod<String>('getYtDlpVersion');

@@ -54,7 +54,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState s) {
-    // A share-dialog download may have added history while we were away.
+    // A download may have finished (and been added to the history) while we were away.
     if (s == AppLifecycleState.resumed) widget.state.reloadHistory();
   }
 
@@ -115,7 +115,7 @@ class GrabPage extends StatefulWidget {
 
 class _GrabPageState extends State<GrabPage> {
   final _controller = TextEditingController();
-  late final DownloadFlow _flow = DownloadFlow(widget.state.downloader, widget.state.store);
+  late final DownloadFlow _flow = DownloadFlow(widget.state.downloader);
   String? _hint;
   bool _expanded = false;
   // Per-grab choice; null = the default from Settings.
@@ -223,7 +223,10 @@ class _GrabPageState extends State<GrabPage> {
         ]),
       ],
       const SizedBox(height: 4),
-      Text('Your default is set in Settings.', style: t.textTheme.bodySmall),
+      Text(
+        c.format.isAudio ? 'Your default is set in Settings.' : '$qualityHint Your default is set in Settings.',
+        style: t.textTheme.bodySmall,
+      ),
     ]);
   }
 
@@ -266,6 +269,14 @@ class _GrabPageState extends State<GrabPage> {
               ]),
               const SizedBox(height: 8),
               Text(r.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+              if (_flow.copyFailed) ...[
+                const SizedBox(height: 8),
+                Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Icon(Icons.info_outline, size: 18, color: t.colorScheme.error),
+                  const SizedBox(width: 6),
+                  Expanded(child: Text(copyFailedText, style: t.textTheme.bodySmall)),
+                ]),
+              ],
               const SizedBox(height: 12),
               Wrap(spacing: 8, children: [
                 FilledButton.icon(
@@ -425,6 +436,8 @@ class _SettingsPageState extends State<SettingsPage> {
     try {
       final r = await widget.state.updateYtDlpNow();
       msg = r == 'updated' ? 'Updated to the latest version.' : 'Already up to date.';
+    } on YtDlpBusyException {
+      msg = "A download is running. Try again when it's finished.";
     } catch (_) {
       msg = "Couldn't update. Check your connection and try again.";
     }
@@ -469,6 +482,11 @@ class _SettingsPageState extends State<SettingsPage> {
                 onChanged: s.format.isAudio ? null : (q) => q == null ? null : st.updateSettings(s.copyWith(quality: q)),
               ),
             ),
+            if (!s.format.isAudio)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text(qualityHint, style: Theme.of(context).textTheme.bodySmall),
+              ),
             SwitchListTile(
               title: const Text('Also save a copy to gallery / Music'),
               subtitle: const Text('Keeps the file in your phone\'s gallery or Music folder too.'),
@@ -493,7 +511,8 @@ class _SettingsPageState extends State<SettingsPage> {
             const Padding(
               padding: EdgeInsets.symmetric(horizontal: 16),
               child: Text(
-                'Sites change often. Grabbit checks for a new yt-dlp once a day on its own.',
+                'Sites change often. Grabbit checks for a new yt-dlp about once a day on its own, '
+                'also when you only share links to it.',
               ),
             ),
           ],

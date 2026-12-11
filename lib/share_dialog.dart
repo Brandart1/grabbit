@@ -1,17 +1,21 @@
-import 'logo.dart';
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'download_flow.dart';
 import 'downloader.dart';
 import 'models.dart';
-import 'store.dart';
+import 'logo.dart';
 import 'theme.dart';
 
 /// Root of the share-target activity: transparent, dimmed, small card.
 class ShareApp extends StatelessWidget {
-  const ShareApp({super.key, required this.downloader, required this.store});
+  const ShareApp({super.key, required this.downloader, required this.loadSettings});
   final Downloader downloader;
-  final Store store;
+
+  /// The default settings; only needed when Dart starts a download itself
+  /// (Retry), so the pop-up doesn't wait for them to show up.
+  final Future<AppSettings> Function() loadSettings;
 
   @override
   Widget build(BuildContext context) => MaterialApp(
@@ -19,54 +23,94 @@ class ShareApp extends StatelessWidget {
         debugShowCheckedModeBanner: false,
         theme: buildTheme(Brightness.light),
         darkTheme: buildTheme(Brightness.dark),
-        home: ShareDialog(downloader: downloader, store: store),
+        home: ShareDialog(downloader: downloader, loadSettings: loadSettings),
       );
 }
 
 class ShareDialog extends StatefulWidget {
-  const ShareDialog({super.key, required this.downloader, required this.store});
+  const ShareDialog({super.key, required this.downloader, required this.loadSettings});
   final Downloader downloader;
-  final Store store;
+  final Future<AppSettings> Function() loadSettings;
 
   @override
   State<ShareDialog> createState() => _ShareDialogState();
 }
 
 class _ShareDialogState extends State<ShareDialog> {
-  late final DownloadFlow flow = DownloadFlow(widget.downloader, widget.store);
+  late final DownloadFlow flow = DownloadFlow(widget.downloader);
   String? _url;
   bool _noUrl = false;
   bool _expanded = false;
 
+  /// Counts shares; a newer one takes the pop-up over (the older download
+  /// keeps running natively and ends in History and a notification).
+  int _generation = 0;
+
   @override
   void initState() {
     super.initState();
+    widget.downloader.onShareChanged = _begin;
     _begin();
   }
 
+  /// The native side has already started the download of the shared link
+  /// (see docs/channel-contract.md); find it and follow it.
   Future<void> _begin() async {
-    String? text;
+    final generation = ++_generation;
+    if (_noUrl || _expanded) {
+      setState(() {
+        _noUrl = false;
+        _expanded = false;
+      });
+    }
+    // Listen before asking, so no event of the task is missed in between.
+    flow.prepare();
+    ShareTask? task;
     try {
-      text = await widget.downloader.getSharedText();
+      task = await widget.downloader.getShareTask();
     } catch (_) {}
-    final url = extractUrl(text);
-    if (!mounted) return;
+    if (!mounted || generation != _generation) return;
+    final url = task?.url;
     if (url == null) {
       setState(() => _noUrl = true);
       return;
     }
     _url = url;
-    await _run();
+    await _run(attach: task);
   }
 
-  Future<void> _run() async {
+  Future<void> _run({ShareTask? attach}) async {
     final url = _url;
     if (url == null) return;
-    final result = await flow.start(url, widget.store.loadSettings());
-    if (result != null) {
+    final generation = _generation;
+    final HistoryEntry? result;
+    final taskId = attach?.taskId;
+    if (taskId != null) {
+      result = await flow.attach(taskId: taskId, url: url, last: attach?.event);
+    } else {
+      flow.prepare(url);
+      AppSettings settings;
       try {
-        await widget.downloader.shareFile(result.path, result.mimeType);
-      } catch (_) {}
+        settings = await widget.loadSettings();
+      } catch (_) {
+        settings = const AppSettings();
+      }
+      if (generation != _generation) return;
+      result = await flow.start(url, settings);
+    }
+    if (generation != _generation) return;
+    if (result != null) {
+      // notified: the pop-up was not on screen when the download ended, so
+      // the native side posted a notification instead; just close.
+      if (!flow.notified) {
+        if (flow.copyFailed) {
+          // A toast stays visible over the share sheet and doesn't hold it up.
+          unawaited(widget.downloader.showToast(copyFailedText).catchError((Object _) {}));
+        }
+        try {
+          await widget.downloader.shareFile(result.path, result.mimeType);
+        } catch (_) {}
+      }
       await widget.downloader.finish();
     } else if (flow.phase == FlowPhase.cancelled) {
       await widget.downloader.finish();
@@ -74,14 +118,18 @@ class _ShareDialogState extends State<ShareDialog> {
   }
 
   Future<void> _cancel() async {
+    final generation = _generation;
     await flow.cancel();
     // The cancelled event will end _run; also close if it never arrives.
     await Future<void>.delayed(const Duration(seconds: 2));
-    if (flow.phase == FlowPhase.running) await widget.downloader.finish();
+    if (generation == _generation && flow.phase == FlowPhase.running) {
+      await widget.downloader.finish();
+    }
   }
 
   @override
   void dispose() {
+    widget.downloader.onShareChanged = null;
     flow.dispose();
     super.dispose();
   }

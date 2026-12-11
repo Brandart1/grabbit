@@ -4,17 +4,18 @@ import 'package:flutter/foundation.dart';
 
 import 'downloader.dart';
 import 'models.dart';
-import 'store.dart';
 
 enum FlowPhase { idle, running, done, error, cancelled }
 
-/// Runs one download and exposes its state. Used by the share dialog and the
+/// Shows one download and exposes its state. Used by the share dialog and the
 /// inline "paste a link" screen so both behave identically.
+///
+/// The native service owns the result (it writes the history entry and posts a
+/// notification when no UI can present it), so this only reports.
 class DownloadFlow extends ChangeNotifier {
-  DownloadFlow(this.downloader, this.store);
+  DownloadFlow(this.downloader);
 
   final Downloader downloader;
-  final Store store;
 
   FlowPhase phase = FlowPhase.idle;
   DownloadState? state;
@@ -26,20 +27,29 @@ class DownloadFlow extends ChangeNotifier {
   HistoryEntry? result;
   String? url;
 
+  /// "Keep a copy" was on, but the copy could not be saved.
+  bool copyFailed = false;
+
+  /// The native side already put the result in a notification (this UI was not
+  /// on screen when the download ended), so don't open the share sheet.
+  bool notified = false;
+
   String? _taskId;
   bool _cancelRequested = false;
   StreamSubscription<DownloadEvent>? _sub;
   final List<DownloadEvent> _early = [];
   Completer<HistoryEntry?>? _done;
-  AppSettings _settings = const AppSettings();
+  String _format = '';
 
   bool get isRunning => phase == FlowPhase.running;
 
-  /// Starts the download; completes when it ends. Returns the history entry on
-  /// success, null otherwise (check [phase]).
-  Future<HistoryEntry?> start(String url, AppSettings settings) async {
+  /// Shows "Starting…" and collects events until [start] or [attach] names the
+  /// task. Call it before asking the native side which task to attach to, so
+  /// no event is missed in between.
+  void prepare([String? url]) {
+    // Whoever waited for the previous task gets "no result".
+    _finish(null);
     this.url = url;
-    _settings = settings;
     phase = FlowPhase.running;
     state = DownloadState.queued;
     progress = -1;
@@ -48,39 +58,81 @@ class DownloadFlow extends ChangeNotifier {
     errorCode = null;
     errorMessage = null;
     result = null;
+    copyFailed = false;
+    notified = false;
     _taskId = null;
     _cancelRequested = false;
     _early.clear();
     _done = Completer<HistoryEntry?>();
+    _sub ??= downloader.events.listen(_onEvent);
     notifyListeners();
+  }
 
-    unawaited(_sub?.cancel());
-    _sub = downloader.events.listen(_onEvent);
+  /// Not awaited: the download works without notifications and must not wait
+  /// for the permission prompt (or a denial).
+  void _askForNotifications() => unawaited(downloader
+      .requestNotificationPermission()
+      .then<void>((_) {}, onError: (Object _) {}));
 
+  /// Starts the download; completes when it ends. Returns the history entry on
+  /// success, null otherwise (check [phase]).
+  Future<HistoryEntry?> start(String url, AppSettings settings) async {
+    prepare(url);
+    _format = settings.wireFormat;
+    final done = _done!;
     try {
-      // Don't wait for the permission prompt (or a denial): the download
-      // works without notifications and should start right away.
-      unawaited(downloader
-          .requestNotificationPermission()
-          .then<void>((_) {}, onError: (Object _) {}));
+      _askForNotifications();
       final id = await downloader.startDownload(
         url: url,
         format: settings.wireFormat,
         quality: settings.wireQuality,
         keepCopy: settings.keepCopy,
       );
-      _taskId = id;
-      if (_cancelRequested) {
-        await downloader.cancelDownload(id);
+      // Unless a newer prepare() took the flow over meanwhile.
+      if (_done == done) {
+        _taskId = id;
+        if (_cancelRequested) {
+          await downloader.cancelDownload(id);
+        }
+        _replayEarly();
       }
-      for (final e in List.of(_early)) {
-        _onEvent(e);
-      }
-      _early.clear();
     } catch (e) {
-      _fail('unknown', e.toString());
+      if (_done == done) _fail('unknown', e.toString());
     }
-    return _done!.future;
+    return done.future;
+  }
+
+  /// Follows a download the native side already started (a shared link).
+  /// [last] is its newest event at the time the native side was asked.
+  /// Call [prepare] first.
+  Future<HistoryEntry?> attach({
+    required String taskId,
+    required String url,
+    DownloadEvent? last,
+  }) async {
+    if (!isRunning || _taskId != null) prepare(url);
+    this.url = url;
+    _format = '';
+    final done = _done!;
+    _taskId = taskId;
+    _askForNotifications();
+    if (_cancelRequested) {
+      try {
+        await downloader.cancelDownload(taskId);
+      } catch (_) {}
+    }
+    // Events collected so far are not newer than [last].
+    _replayEarly();
+    if (last != null && last.taskId == taskId) _onEvent(last);
+    return done.future;
+  }
+
+  void _replayEarly() {
+    final early = List.of(_early);
+    _early.clear();
+    for (final e in early) {
+      _onEvent(e);
+    }
   }
 
   Future<void> cancel() async {
@@ -117,13 +169,15 @@ class DownloadFlow extends ChangeNotifier {
           url: url ?? '',
           path: path,
           mimeType: e.mimeType ?? 'video/mp4',
-          format: _settings.wireFormat,
+          format: _format,
           date: DateTime.now(),
         );
+        copyFailed = e.copyError != null;
+        notified = e.notified;
         phase = FlowPhase.done;
-        store.addHistory(result!);
         _finish(result);
       case DownloadState.error:
+        notified = e.notified;
         _fail(e.errorCode, e.errorMessage);
       case DownloadState.cancelled:
         phase = FlowPhase.cancelled;

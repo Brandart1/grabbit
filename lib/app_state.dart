@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import 'downloader.dart';
@@ -6,14 +8,26 @@ import 'store.dart';
 
 /// Settings + history shared by the full-app screens.
 class AppState extends ChangeNotifier {
-  AppState(this.downloader, this.store)
-      : settings = store.loadSettings(),
-        history = store.loadHistory();
+  AppState(this.downloader, this.store) : settings = store.loadSettings() {
+    reloadHistory();
+    // Any finished download (from here or from the share pop-up) is in the
+    // history by the time its "done" event arrives.
+    _sub = downloader.events.listen((e) {
+      if (e.state == DownloadState.done) reloadHistory();
+    }, onError: (Object _) {});
+  }
 
   final Downloader downloader;
   final Store store;
   AppSettings settings;
-  List<HistoryEntry> history;
+  List<HistoryEntry> history = const [];
+  StreamSubscription<DownloadEvent>? _sub;
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    super.dispose();
+  }
 
   Future<void> updateSettings(AppSettings s) async {
     settings = s;
@@ -21,32 +35,35 @@ class AppState extends ChangeNotifier {
     await store.saveSettings(s);
   }
 
-  /// Re-reads history (the flow writes to the store directly).
+  /// Re-reads the history, which the native side owns and writes.
   Future<void> reloadHistory() async {
-    await store.reload();
-    history = store.loadHistory();
-    notifyListeners();
+    try {
+      history = HistoryEntry.decodeList(await downloader.getHistory());
+      notifyListeners();
+    } catch (_) {
+      // Keep what we have.
+    }
   }
 
   Future<void> remove(HistoryEntry e) async {
-    history = await store.removeHistory(e);
+    // Right away, so the dismissed row is gone before the next build.
+    history = history.where((x) => x.path != e.path).toList();
     notifyListeners();
+    try {
+      history = HistoryEntry.decodeList(await downloader.removeHistory(e.path));
+      notifyListeners();
+    } catch (_) {}
   }
 
-  /// Silent yt-dlp update at most once per 24 h.
+  /// Silent yt-dlp update at most once per 24 h. The native side keeps the
+  /// time (it also updates after downloads), so this never updates twice.
   Future<void> autoUpdateYtDlp() async {
-    if (!store.ytDlpUpdateDue) return;
     try {
-      await downloader.updateYtDlp();
-      await store.markYtDlpUpdated();
+      await downloader.autoUpdateYtDlp();
     } catch (_) {
       // Silent; will retry on a later start.
     }
   }
 
-  Future<String> updateYtDlpNow() async {
-    final r = await downloader.updateYtDlp();
-    await store.markYtDlpUpdated();
-    return r;
-  }
+  Future<String> updateYtDlpNow() => downloader.updateYtDlp();
 }

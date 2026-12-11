@@ -12,8 +12,14 @@ object Formats {
         else -> null
     }
 
-    /** Returns yt-dlp command line arguments (option, value, option, ...). */
-    fun args(format: String, quality: String): List<String> {
+    /** "max" on MP4 merges whatever has the most pixels, which ffmpeg may refuse to put in MP4. */
+    fun canFallBackToMkv(format: String, quality: String) = format == "mp4" && quality == "max"
+
+    /**
+     * Returns yt-dlp command line arguments (option, value, option, ...).
+     * [mkvFallback]: second attempt for mp4/max after ffmpeg could not write an MP4.
+     */
+    fun args(format: String, quality: String, mkvFallback: Boolean = false): List<String> {
         val smallest = quality == "smallest"
         val cap = height(quality)?.let { "[height<=$it]" } ?: ""
         return when (format) {
@@ -32,13 +38,23 @@ object Formats {
                 // Real webm (VP9/Opus) where the site has it. Sites without webm
                 // (TikTok, Instagram) fall back to their native container instead of
                 // a slow on-device re-encode; the reported mimeType follows the file.
+                // yt-dlp's default order already puts resolution first, so "max"
+                // (the best resolution webm) is the same as "best" here.
                 "-f",
                 if (cap.isEmpty()) "bv*[ext=webm]+ba[ext=webm]/b[ext=webm]/bv*+ba/b"
                 else "bv*[ext=webm]$cap+ba[ext=webm]/b[ext=webm]$cap/bv*$cap+ba/b$cap/bv*+ba/b",
                 "--merge-output-format", "webm/mp4/mkv",
             ) + if (smallest) listOf("-S", "+res,+size,+br") else emptyList()
 
-            else -> listOf(
+            else -> if (quality == "max") {
+                // Resolution first (4K on YouTube is VP9/AV1 only); H.264 and AAC only
+                // break ties. AAC audio also keeps the merged file a valid MP4.
+                listOf("-f", "bv*+ba/b", "-S", "res,vcodec:h264,acodec:aac") +
+                    if (mkvFallback) listOf("--merge-output-format", "mkv")
+                    // A single "mp4" forces MP4 for any codec; "mp4/mkv" would make
+                    // yt-dlp pick mkv for every VP9/AV1 video.
+                    else listOf("--merge-output-format", "mp4", "--remux-video", "mp4")
+            } else listOf(
                 // mp4: prefer H.264 + AAC (plays everywhere), fall back to anything, end up in MP4.
                 "-f",
                 if (cap.isEmpty()) "bv*+ba/b" else "bv*$cap+ba/b$cap/bv*+ba/b",
@@ -64,6 +80,9 @@ object Formats {
 
 /** Maps yt-dlp's stderr to the contract's errorCode. */
 object Errors {
+    private val storage = listOf(
+        "no space left on device", "enospc", "errno 28", "not enough space", "disk full",
+    )
     private val private_ = listOf(
         "private video", "video is private", "this video is private", "is private",
         "private account", "this account is private", "only available to followers",
@@ -74,10 +93,19 @@ object Errors {
         "confirm your age", "age-restricted", "age restricted", "requested content is not available",
         "authentication", "rate-limit reached",
     )
+    private val unavailable = listOf(
+        "video unavailable", "video is unavailable", "has been removed", "has been deleted",
+        "was deleted", "been terminated", "does not exist", "doesn't exist",
+        "no longer available", "is not available", "isn't available", "page not found",
+        "http error 404", "http error 410",
+    )
+    // "is not available" that does not mean the video is gone.
+    private val notGone = listOf(
+        "requested format", "your country", "your location", "geo-restrict", "geo restrict",
+    )
     private val unsupported = listOf(
         "unsupported url", "is not a valid url", "no video formats found",
         "there is no video in this post", "no media found", "no video could be found",
-        "does not exist", "video unavailable", "has been removed", "http error 404",
     )
     private val network = listOf(
         "urlopen error", "timed out", "name or service not known", "name resolution",
@@ -85,16 +113,30 @@ object Errors {
         "connection refused", "connection aborted", "transporterror", "getaddrinfo",
         "unable to connect", "ssl:", "failed to resolve", "incompleteread",
     )
+    private val postprocessing = listOf("postprocessing", "conversion failed", "ffmpeg")
 
+    /**
+     * Order matters: a full disk is unambiguous; "Video unavailable. This video is
+     * private" is private; "content is not available ... or login required" is login;
+     * anything else that is gone is unavailable; unsupported comes last.
+     */
     fun code(message: String): String {
         val m = message.lowercase()
         return when {
+            storage.any(m::contains) -> "storage"
             private_.any(m::contains) -> "private"
             network.any(m::contains) -> "network"
             login.any(m::contains) -> "login_required"
             unsupported.any(m::contains) -> "unsupported"
+            unavailable.any(m::contains) && notGone.none(m::contains) -> "unavailable"
             else -> "unknown"
         }
+    }
+
+    /** True when yt-dlp downloaded the streams but ffmpeg failed to merge/convert them. */
+    fun isPostprocessing(message: String): Boolean {
+        val m = details(message).lowercase()
+        return postprocessing.any(m::contains) && code(message) != "storage"
     }
 
     /** The ERROR line(s) of yt-dlp's output, or its tail when there is none. */

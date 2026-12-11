@@ -8,6 +8,8 @@ import com.yausername.youtubedl_android.YoutubeDL
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 class GrabbitApp : Application() {
     override fun onCreate() {
@@ -36,6 +38,64 @@ object Ytdl {
         YoutubeDL.getInstance().init(app)
         FFmpeg.getInstance().init(app)
         ready = true
+    }
+}
+
+/**
+ * Updates yt-dlp (stable channel). An update never runs while a yt-dlp process is
+ * active: downloads hold the read side of [lock] while yt-dlp runs, an update needs
+ * the write side and gives up when it cannot get it.
+ */
+object YtdlpUpdate {
+    enum class Mode {
+        /** The "Update yt-dlp" button: always checks. */
+        MANUAL,
+
+        /** Once a day, after a download or when the app opens. */
+        AUTO,
+
+        /** A download failed in a way a newer yt-dlp might fix. */
+        AFTER_FAILURE,
+    }
+
+    enum class Result { UPDATED, UP_TO_DATE, SKIPPED, BUSY }
+
+    private val lock = ReentrantReadWriteLock()
+
+    /**
+     * Blocks while an update is being installed. Returns false if [cancelled]
+     * turned true first; otherwise the caller must call [downloadFinished].
+     */
+    fun downloadStarting(cancelled: () -> Boolean): Boolean {
+        while (!cancelled()) {
+            if (lock.readLock().tryLock(250, TimeUnit.MILLISECONDS)) return true
+        }
+        return false
+    }
+
+    fun downloadFinished() = lock.readLock().unlock()
+
+    /** Blocking; call from a background thread. Throws when the update itself fails. */
+    fun run(context: Context, mode: Mode): Result {
+        val app = context.applicationContext
+        val due = when (mode) {
+            Mode.MANUAL -> true
+            Mode.AUTO -> UpdateClock.isDue(app)
+            Mode.AFTER_FAILURE -> UpdateClock.isDueAfterFailure(app)
+        }
+        if (!due) return Result.SKIPPED
+        if (!lock.writeLock().tryLock()) return Result.BUSY
+        try {
+            // Another caller may have updated while this one waited for init.
+            if (mode == Mode.AUTO && !UpdateClock.isDue(app)) return Result.SKIPPED
+            UpdateClock.markAttempt(app)
+            Ytdl.ensureInit(app)
+            val status = YoutubeDL.getInstance().updateYoutubeDL(app, YoutubeDL.UpdateChannel.STABLE)
+            UpdateClock.markSuccess(app)
+            return if (status == YoutubeDL.UpdateStatus.DONE) Result.UPDATED else Result.UP_TO_DATE
+        } finally {
+            lock.writeLock().unlock()
+        }
     }
 }
 

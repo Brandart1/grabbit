@@ -2,14 +2,12 @@ package io.github.brandart1.grabbit
 
 import android.Manifest
 import android.content.ActivityNotFoundException
-import android.content.ClipData
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.widget.Toast
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import com.yausername.youtubedl_android.YoutubeDL
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -25,11 +23,44 @@ abstract class GrabbitActivity : FlutterActivity() {
     private var sink: EventChannel.EventSink? = null
     private var pendingNotificationResult: MethodChannel.Result? = null
 
-    /** EXTRA_TEXT of the share intent, null when this is not a share launch. */
-    protected open fun sharedText(): String? = null
+    /** Between onStart and onStop, i.e. on screen (maybe behind a permission dialog). */
+    @Volatile
+    private var started = false
+
+    /** The share pop-up's link and download (see `getShareTask`); null in the full app. */
+    protected open fun shareTask(): Map<String, Any?>? = null
 
     /** Closes this activity (ShareActivity also removes its task). */
     protected open fun close() = finish()
+
+    /** Whether this activity's Flutter UI is (still) the one presenting [taskId]. */
+    protected open fun presents(taskId: String): Boolean = true
+
+    /** Main thread. Dart started [taskId] from this activity. */
+    protected open fun onDownloadStarted(taskId: String) {}
+
+    /**
+     * True if the result of [taskId] can be handed to this activity's UI now: it is on
+     * screen (so it may open the share sheet) and still showing that download.
+     */
+    fun canPresent(taskId: String): Boolean =
+        started && !isFinishing && !isDestroyed && presents(taskId)
+
+    /**
+     * Main thread. The service posted a notification for [taskId] because this
+     * activity could not present the result.
+     */
+    open fun onResultNotified(taskId: String) {}
+
+    override fun onStart() {
+        super.onStart()
+        started = true
+    }
+
+    override fun onStop() {
+        started = false
+        super.onStop()
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -62,7 +93,7 @@ abstract class GrabbitActivity : FlutterActivity() {
     private fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         try {
             when (call.method) {
-                "getSharedText" -> result.success(sharedText())
+                "getShareTask" -> result.success(shareTask())
                 "startDownload" -> startDownload(call, result)
                 "cancelDownload" -> {
                     val taskId = call.argument<String>("taskId")
@@ -76,7 +107,20 @@ abstract class GrabbitActivity : FlutterActivity() {
                     val path = call.argument<String>("path")
                     result.success(path != null && File(path).isFile)
                 }
-                "updateYtDlp" -> updateYtDlp(result)
+                "getHistory" -> result.success(HistoryStore.json(this))
+                "removeHistory" -> {
+                    val path = call.argument<String>("path")
+                        ?: return result.error("bad_args", "path missing", null)
+                    result.success(HistoryStore.remove(this, path))
+                }
+                "showToast" -> {
+                    val message = call.argument<String>("message")
+                        ?: return result.error("bad_args", "message missing", null)
+                    Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+                    result.success(null)
+                }
+                "updateYtDlp" -> updateYtDlp(result, YtdlpUpdate.Mode.MANUAL)
+                "autoUpdateYtDlp" -> updateYtDlp(result, YtdlpUpdate.Mode.AUTO)
                 "getYtDlpVersion" -> background(result) {
                     Ytdl.ensureInit(this)
                     YoutubeDL.getInstance().versionName(applicationContext)
@@ -102,15 +146,23 @@ abstract class GrabbitActivity : FlutterActivity() {
         val quality = call.argument<String>("quality") ?: "best"
         val keepCopy = call.argument<Boolean>("keepCopy") ?: false
 
-        // Android 7–9 only: the gallery copy needs the legacy storage permission.
-        // The download starts right away; the copy is skipped if the user declines.
+        requestStoragePermissionIfNeeded(keepCopy)
+        val taskId = DownloadService.start(this, url, format, quality, keepCopy, owner = this)
+        onDownloadStarted(taskId)
+        result.success(taskId)
+    }
+
+    /**
+     * Android 7–9 only: the gallery copy needs the legacy storage permission.
+     * The download starts right away; the copy is skipped if the user declines.
+     */
+    protected fun requestStoragePermissionIfNeeded(keepCopy: Boolean) {
         if (keepCopy && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
             != PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_STORAGE)
         }
-        result.success(DownloadService.start(this, url, format, quality, keepCopy))
     }
 
     private fun sendFile(call: MethodCall, result: MethodChannel.Result, view: Boolean) {
@@ -121,42 +173,30 @@ abstract class GrabbitActivity : FlutterActivity() {
             return result.error("file_missing", "File no longer exists: $path", null)
         }
         val mime = call.argument<String>("mimeType") ?: Formats.mimeFor(file)
-        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
-        val intent = if (view) {
-            Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
-        } else {
-            Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uri)
-        }
-        // ClipData makes the read grant reach the chooser's preview and the chosen app.
-        intent.clipData = ClipData.newRawUri(file.name, uri)
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         try {
-            // NEW_TASK: Dart calls finish() right after shareFile returns, and
-            // ShareActivity removes its whole task; the chooser must not be in it.
-            if (view) {
-                startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            } else {
-                startActivity(
-                    Intent.createChooser(intent, null).addFlags(
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK
-                    )
-                )
-            }
+            startActivity(
+                if (view) FileShare.view(this, file, mime) else FileShare.chooser(this, file, mime)
+            )
             result.success(null)
         } catch (e: ActivityNotFoundException) {
             result.error("no_app", "No app can handle this file", null)
         }
     }
 
-    private fun updateYtDlp(result: MethodChannel.Result) {
+    private fun updateYtDlp(result: MethodChannel.Result, mode: YtdlpUpdate.Mode) {
         Ytdl.io.execute {
             try {
-                Ytdl.ensureInit(this)
-                val status = YoutubeDL.getInstance()
-                    .updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
-                val value =
-                    if (status == YoutubeDL.UpdateStatus.DONE) "updated" else "up_to_date"
-                main.post { result.success(value) }
+                when (YtdlpUpdate.run(this, mode)) {
+                    YtdlpUpdate.Result.UPDATED -> main.post { result.success("updated") }
+                    YtdlpUpdate.Result.UP_TO_DATE -> main.post { result.success("up_to_date") }
+                    YtdlpUpdate.Result.SKIPPED -> main.post { result.success("skipped") }
+                    YtdlpUpdate.Result.BUSY ->
+                        if (mode == YtdlpUpdate.Mode.MANUAL) {
+                            main.post { result.error("busy", "A download is running", null) }
+                        } else {
+                            main.post { result.success("skipped") }
+                        }
+                }
             } catch (e: Throwable) {
                 val message = generateSequence(e) { it.cause }
                     .mapNotNull { it.message }.firstOrNull() ?: e.javaClass.simpleName

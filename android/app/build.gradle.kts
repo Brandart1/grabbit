@@ -96,4 +96,9 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid")
     implementation("androidx.core:core-ktx:1.15.0")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+
+    // JVM unit tests (src/test): ./gradlew :app:testDebugUnitTest
+    testImplementation("junit:junit:4.13.2")
+    // android.jar only has stubs of org.json; HistoryJson needs the real thing in tests.
+    testImplementation("org.json:json:20250517")
 }

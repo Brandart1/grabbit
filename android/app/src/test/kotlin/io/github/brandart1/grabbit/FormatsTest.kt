@@ -1,0 +1,152 @@
+package io.github.brandart1.grabbit
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class FormatsTest {
+    private val formats = listOf("mp4", "webm", "m4a", "mp3")
+    private val qualities = listOf("max", "best", "1080", "720", "smallest")
+
+    private fun value(args: List<String>, option: String): String? =
+        args.indexOf(option).takeIf { it >= 0 }?.let { args[it + 1] }
+
+    @Test
+    fun everyCombinationHasAFormatSelector() {
+        for (f in formats) for (q in qualities) {
+            val args = Formats.args(f, q)
+            assertTrue("$f/$q", value(args, "-f")!!.isNotEmpty())
+            assertEquals("$f/$q: one -f", 1, args.count { it == "-f" })
+            assertTrue("$f/$q: at most one -S", args.count { it == "-S" } <= 1)
+        }
+    }
+
+    @Test
+    fun mp4Best_prefersH264BeforeResolution() {
+        assertEquals(
+            listOf(
+                "-f", "bv*+ba/b", "-S", "vcodec:h264,res,acodec:aac",
+                "--merge-output-format", "mp4", "--remux-video", "mp4",
+            ),
+            Formats.args("mp4", "best"),
+        )
+    }
+
+    @Test
+    fun mp4Max_sortsByResolutionFirstAndStaysMp4() {
+        val args = Formats.args("mp4", "max")
+        assertEquals(
+            listOf(
+                "-f", "bv*+ba/b", "-S", "res,vcodec:h264,acodec:aac",
+                "--merge-output-format", "mp4", "--remux-video", "mp4",
+            ),
+            args,
+        )
+        val sort = value(args, "-S")!!.split(",")
+        assertEquals("res", sort.first())
+        assertTrue(sort.indexOf("vcodec:h264") > sort.indexOf("res"))
+    }
+
+    @Test
+    fun mp4Max_mkvOnlyAsFallback() {
+        assertTrue(Formats.canFallBackToMkv("mp4", "max"))
+        for (f in formats) for (q in qualities) {
+            if (f == "mp4" && q == "max") continue
+            assertFalse("$f/$q", Formats.canFallBackToMkv(f, q))
+            assertEquals("$f/$q", Formats.args(f, q), Formats.args(f, q, mkvFallback = true))
+        }
+        val fallback = Formats.args("mp4", "max", mkvFallback = true)
+        assertEquals("mkv", value(fallback, "--merge-output-format"))
+        assertEquals("res,vcodec:h264,acodec:aac", value(fallback, "-S"))
+        assertFalse(fallback.contains("--remux-video"))
+    }
+
+    @Test
+    fun mp4Capped() {
+        for (h in listOf("1080", "720")) {
+            val args = Formats.args("mp4", h)
+            assertEquals("bv*[height<=$h]+ba/b[height<=$h]/bv*+ba/b", value(args, "-f"))
+            assertEquals("vcodec:h264,res,acodec:aac", value(args, "-S"))
+            assertEquals("mp4", value(args, "--merge-output-format"))
+            assertEquals("mp4", value(args, "--remux-video"))
+        }
+    }
+
+    @Test
+    fun mp4Smallest() {
+        val args = Formats.args("mp4", "smallest")
+        assertEquals("bv*+ba/b", value(args, "-f"))
+        assertEquals("+res,vcodec:h264,acodec:aac,+size", value(args, "-S"))
+        assertEquals("mp4", value(args, "--merge-output-format"))
+    }
+
+    @Test
+    fun webm() {
+        val best = Formats.args("webm", "best")
+        assertEquals(
+            listOf(
+                "-f", "bv*[ext=webm]+ba[ext=webm]/b[ext=webm]/bv*+ba/b",
+                "--merge-output-format", "webm/mp4/mkv",
+            ),
+            best,
+        )
+        // yt-dlp's default order is resolution first: max is the best resolution webm.
+        assertEquals(best, Formats.args("webm", "max"))
+        assertEquals(
+            "bv*[ext=webm][height<=720]+ba[ext=webm]/b[ext=webm][height<=720]" +
+                "/bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
+            value(Formats.args("webm", "720"), "-f"),
+        )
+        assertTrue(value(Formats.args("webm", "1080"), "-f")!!.contains("[height<=1080]"))
+        assertEquals("+res,+size,+br", value(Formats.args("webm", "smallest"), "-S"))
+    }
+
+    @Test
+    fun audio() {
+        for (q in listOf("max", "best", "1080", "720")) {
+            assertEquals(
+                listOf("-f", "ba[ext=m4a]/ba/b", "-x", "--audio-format", "m4a"),
+                Formats.args("m4a", q),
+            )
+            assertEquals(
+                listOf("-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "2"),
+                Formats.args("mp3", q),
+            )
+        }
+        assertEquals("+size,+br", value(Formats.args("m4a", "smallest"), "-S"))
+        assertEquals("7", value(Formats.args("mp3", "smallest"), "--audio-quality"))
+        assertEquals("+size,+br", value(Formats.args("mp3", "smallest"), "-S"))
+    }
+
+    @Test
+    fun unknownValuesBehaveLikeMp4Best() {
+        assertEquals(Formats.args("mp4", "best"), Formats.args("mov", "weird"))
+    }
+
+    @Test
+    fun isAudioAndMime() {
+        assertTrue(Formats.isAudio("m4a"))
+        assertTrue(Formats.isAudio("mp3"))
+        assertFalse(Formats.isAudio("mp4"))
+        assertFalse(Formats.isAudio("webm"))
+        assertEquals("video/mp4", Formats.mimeFor(File("a.MP4")))
+        assertEquals("video/webm", Formats.mimeFor(File("a.webm")))
+        assertEquals("video/x-matroska", Formats.mimeFor(File("a.mkv")))
+        assertEquals("audio/mp4", Formats.mimeFor(File("a.m4a")))
+        assertEquals("audio/mpeg", Formats.mimeFor(File("a.mp3")))
+        assertEquals("application/octet-stream", Formats.mimeFor(File("a.bin")))
+    }
+
+    @Test
+    fun downloadSettingsFallbacks() {
+        assertEquals(DownloadSettings("mp4", "best", false), DownloadSettings.of(null, null, null))
+        assertEquals(DownloadSettings("mp4", "best", false), DownloadSettings.of("x", "y", false))
+        assertEquals(DownloadSettings("webm", "max", true), DownloadSettings.of("webm", "max", true))
+        assertEquals(DownloadSettings("mp4", "720", false), DownloadSettings.of("mp4", "720", null))
+        // Audio ignores the quality setting, as in Dart's AppSettings.wireQuality.
+        assertEquals(DownloadSettings("mp3", "best", true), DownloadSettings.of("mp3", "smallest", true))
+        assertEquals(DownloadSettings("m4a", "best", false), DownloadSettings.of("m4a", "max", false))
+    }
+}

@@ -47,4 +47,5 @@ Same scheme as better-betteruntis: tag `vX.Y.Z[-alpha.N|-beta]`, X.Y.Z must equa
 ## Status
 - 2026-12-11: v0.1.0-alpha.1 and alpha.2 released; the user tested alpha.2 on their phone and reported that everything works (sharing, real links, in-app update).
 - 2026-12-11: v1.0.0 released as the first stable version.
+- 2026-12-11: v1.0.1: native-owned history and result notifications, native share start, yt-dlp auto-update from the service, max quality, new error codes, backup disabled, CI builds APK + Kotlin tests. Riskiest untested parts (check on device if something breaks): service start in ShareActivity.onCreate, Share action in the finished notification, second share while one runs (`shareChanged`), max quality muxing to MP4, history import from 1.0.0.
 R8/minify is off (youtubedl-android ships no keep rules). Possible next steps: cookies/login for Instagram and TikTok, translations.

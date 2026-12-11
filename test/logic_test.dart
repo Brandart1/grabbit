@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:grabbit/downloader.dart';
 import 'package:grabbit/models.dart';
 
 void main() {
@@ -28,6 +29,28 @@ void main() {
     test('takes the first link', () {
       expect(extractUrl('http://a.com/x https://b.com/y'), 'http://a.com/x');
     });
+    // The cases below mirror UrlsTest.kt (the native extractor); keep them in step.
+    test('more trailing punctuation', () {
+      expect(extractUrl('"https://youtu.be/abc"'), 'https://youtu.be/abc');
+      expect(extractUrl('<https://youtu.be/abc>'), 'https://youtu.be/abc');
+      expect(extractUrl('https://youtu.be/abc…'), 'https://youtu.be/abc');
+      expect(extractUrl("[link: https://youtu.be/abc]}'"), 'https://youtu.be/abc');
+    });
+    test('scheme is case-insensitive', () {
+      expect(extractUrl('see HTTPS://YouTu.be/Abc'), 'HTTPS://YouTu.be/Abc');
+    });
+    test('unicode spaces end the link', () {
+      expect(extractUrl('https://youtu.be/abc\u00A0more'), 'https://youtu.be/abc');
+      expect(extractUrl('https://youtu.be/abc\u2028more'), 'https://youtu.be/abc');
+      expect(extractUrl('https://youtu.be/abc\u3000more'), 'https://youtu.be/abc');
+      expect(extractUrl('https://youtu.be/abc\tmore'), 'https://youtu.be/abc');
+    });
+    test('too short or not http', () {
+      expect(extractUrl('https://...'), isNull);
+      expect(extractUrl('ftp://a.com/x'), isNull);
+      expect(extractUrl('http://a'), isNull);
+      expect(extractUrl('http://ab'), 'http://ab');
+    });
     test('no URL', () {
       expect(extractUrl('just words'), isNull);
       expect(extractUrl(''), isNull);
@@ -54,7 +77,17 @@ void main() {
     });
     test('wire values match the contract', () {
       expect(VideoFormat.values.map((e) => e.wire), ['mp4', 'webm', 'm4a', 'mp3']);
-      expect(Quality.values.map((e) => e.wire), ['best', '1080', '720', 'smallest']);
+      expect(Quality.values.map((e) => e.wire), ['max', 'best', '1080', '720', 'smallest']);
+    });
+    test('max quality', () {
+      expect(Quality.parse('max'), Quality.max);
+      expect(Quality.max.label, 'Max (any codec)');
+      expect(Quality.best.label, 'Best (most compatible)');
+      expect(const AppSettings(quality: Quality.max).wireQuality, 'max');
+      expect(const AppSettings(format: VideoFormat.webm, quality: Quality.max).wireQuality, 'max');
+      // Audio has no video quality.
+      expect(const AppSettings(format: VideoFormat.m4a, quality: Quality.max).wireQuality, 'best');
+      expect(const AppSettings().quality, Quality.best, reason: 'the default stays "best"');
     });
     test('unknown values fall back', () {
       expect(VideoFormat.parse('x'), VideoFormat.mp4);
@@ -79,6 +112,15 @@ void main() {
       expect(back.first.date, e.date);
       expect(back.first.path, '/data/x.mp4');
     });
+    test('reads an entry written by the native side', () {
+      final back = HistoryEntry.decodeList(
+        '[{"title":"Clip","url":"https://www.youtube.com/watch?v=1","path":"/data/d/a.mp4",'
+        '"mimeType":"video/mp4","format":"mp4","date":"2026-12-11T10:00:00.123"}]',
+      );
+      expect(back.single.title, 'Clip');
+      expect(back.single.host, 'youtube.com');
+      expect(back.single.date, DateTime(2026, 12, 11, 10, 0, 0, 123));
+    });
     test('garbage decodes to empty', () {
       expect(HistoryEntry.decodeList('not json'), isEmpty);
       expect(HistoryEntry.decodeList(null), isEmpty);
@@ -86,9 +128,57 @@ void main() {
   });
 
   test('friendlyError covers codes', () {
-    for (final c in ['private', 'unsupported', 'network', 'login_required', 'unknown', null]) {
+    final codes = ['private', 'unavailable', 'storage', 'unsupported', 'network', 'login_required', 'unknown'];
+    for (final c in [...codes, null]) {
       expect(friendlyError(c), isNotEmpty);
     }
-    expect(friendlyError('network'), isNot(friendlyError('private')));
+    expect(codes.map(friendlyError).toSet(), hasLength(codes.length), reason: 'every code has its own text');
+    expect(friendlyError(null), friendlyError('unknown'));
+  });
+
+  test('the new error codes have their texts', () {
+    expect(
+      friendlyError('unavailable'),
+      "This video isn't available anymore. It may have been deleted or made private.",
+    );
+    expect(friendlyError('storage'), 'Your phone is out of storage space.');
+  });
+
+  group('channel maps', () {
+    test('done event with copyError and notified', () {
+      final e = DownloadEvent.fromMap({
+        'taskId': 'a',
+        'state': 'done',
+        'progress': 100.0,
+        'etaSeconds': 0,
+        'filePath': '/d/f.mp4',
+        'mimeType': 'video/mp4',
+        'savedUri': null,
+        'copyError': 'failed',
+        'notified': true,
+      });
+      expect(e.state, DownloadState.done);
+      expect(e.copyError, 'failed');
+      expect(e.notified, isTrue);
+    });
+    test('older shape: no copyError, not notified', () {
+      final e = DownloadEvent.fromMap({'taskId': 'a', 'state': 'running'});
+      expect(e.copyError, isNull);
+      expect(e.notified, isFalse);
+    });
+    test('share task', () {
+      expect(ShareTask.fromMap(null), isNull);
+      final t = ShareTask.fromMap({
+        'url': 'https://youtu.be/a',
+        'taskId': 'n1',
+        'event': {'taskId': 'n1', 'state': 'fetching'},
+      })!;
+      expect(t.url, 'https://youtu.be/a');
+      expect(t.taskId, 'n1');
+      expect(t.event!.state, DownloadState.fetching);
+      final none = ShareTask.fromMap({'url': null, 'taskId': null, 'event': null})!;
+      expect(none.url, isNull);
+      expect(none.event, isNull);
+    });
   });
 }

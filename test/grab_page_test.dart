@@ -4,6 +4,7 @@ import 'package:grabbit/app_state.dart';
 import 'package:grabbit/download_flow.dart';
 import 'package:grabbit/downloader.dart';
 import 'package:grabbit/home.dart';
+import 'package:grabbit/models.dart';
 import 'package:grabbit/store.dart';
 import 'package:grabbit/update_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -46,10 +47,119 @@ void main() {
     expect(d.lastStart?['quality'], '720');
   });
 
-  test('fetching has its own status text', () async {
+  testWidgets('Max quality can be picked and has a hint', (tester) async {
+    final d = await pumpApp(tester, {});
+    expect(find.text('Best (most compatible)'), findsOneWidget);
+    expect(find.textContaining('Max can be 4K, but may not play everywhere.'), findsOneWidget);
+    await tester.tap(find.text('Max (any codec)'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'https://youtu.be/abc123');
+    await tester.tap(find.widgetWithText(FilledButton, 'Grab'));
+    await tester.pump();
+    expect(d.lastStart, {'url': 'https://youtu.be/abc123', 'format': 'mp4', 'quality': 'max', 'keepCopy': false});
+  });
+
+  testWidgets('Settings explains Best and Max', (tester) async {
+    await pumpApp(tester, {});
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    expect(find.text('Best (most compatible)'), findsOneWidget);
+    expect(find.text('Max can be 4K, but may not play everywhere.'), findsOneWidget);
+  });
+
+  String historyJson(String path) => HistoryEntry.encodeList([
+        HistoryEntry(
+          title: 'Clip',
+          url: 'https://youtu.be/abc123',
+          path: path,
+          mimeType: 'video/mp4',
+          format: 'mp4',
+          date: DateTime(2026, 12, 11),
+        ),
+      ]);
+
+  testWidgets('a finished grab is in History once, as written by the native side', (tester) async {
+    final d = await pumpApp(tester, {});
+    await tester.enterText(find.byType(TextField), 'https://youtu.be/abc123');
+    await tester.tap(find.widgetWithText(FilledButton, 'Grab'));
+    await tester.pump();
+
+    // The service writes the entry, then reports "done".
+    d.history = historyJson('/d/f.mp4');
+    d.controller.add(const DownloadEvent(taskId: 't1', state: DownloadState.done, title: 'Clip', filePath: '/d/f.mp4', mimeType: 'video/mp4'));
+    await tester.pumpAndSettle();
+    expect(find.text('Done'), findsOneWidget);
+    expect(find.text("Couldn't save a copy to your gallery."), findsNothing);
+
+    await tester.tap(find.text('History'));
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: find.byType(ListTile), matching: find.text('Clip')), findsOneWidget);
+    // Dart keeps no history of its own any more.
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getKeys().where((k) => k.contains('history')), isEmpty);
+  });
+
+  testWidgets('a download finished elsewhere (share pop-up) shows up in History', (tester) async {
+    final d = await pumpApp(tester, {});
+    d.history = historyJson('/d/shared.mp4');
+    d.controller.add(const DownloadEvent(taskId: 'from-share', state: DownloadState.done, filePath: '/d/shared.mp4', mimeType: 'video/mp4', notified: true));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('History'));
+    await tester.pumpAndSettle();
+    expect(find.text('Clip'), findsOneWidget);
+  });
+
+  testWidgets('removing a History entry goes through the native store', (tester) async {
     SharedPreferences.setMockInitialValues({});
-    final flow = DownloadFlow(FakeDownloader(), Store(await SharedPreferences.getInstance()))
-      ..state = DownloadState.fetching;
+    final d = FakeDownloader()..history = historyJson('/d/f.mp4');
+    final state = AppState(d, Store(await SharedPreferences.getInstance()));
+    await tester.pumpWidget(GrabbitApp(state: state, updates: const UpdateService.disabled()));
+    await tester.pumpAndSettle();
+    expect(state.history.single.path, '/d/f.mp4');
+    await state.remove(state.history.single);
+    expect(d.calls, contains('removeHistory:/d/f.mp4'));
+    expect(state.history, isEmpty);
+    expect(d.history, '[]');
+  });
+
+  testWidgets('the result card says when the gallery copy failed', (tester) async {
+    final d = await pumpApp(tester, {'flutter.keepCopy': true});
+    await tester.enterText(find.byType(TextField), 'https://youtu.be/abc123');
+    await tester.tap(find.widgetWithText(FilledButton, 'Grab'));
+    await tester.pump();
+    expect(d.lastStart?['keepCopy'], isTrue);
+    d.controller.add(const DownloadEvent(
+      taskId: 't1',
+      state: DownloadState.done,
+      title: 'Clip',
+      filePath: '/d/f.mp4',
+      mimeType: 'video/mp4',
+      copyError: 'permission_denied',
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Done'), findsOneWidget);
+    expect(find.text("Couldn't save a copy to your gallery."), findsOneWidget);
+    expect(find.text('Share'), findsOneWidget);
+  });
+
+  testWidgets('the daily yt-dlp update is left to the native side', (tester) async {
+    final d = await pumpApp(tester, {});
+    expect(d.calls, contains('autoUpdateYtDlp'));
+    expect(d.calls, isNot(contains('updateYtDlp')));
+  });
+
+  testWidgets('Update yt-dlp says when a download is in the way', (tester) async {
+    final d = await pumpApp(tester, {});
+    d.updateError = const YtDlpBusyException();
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Update yt-dlp'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('A download is running'), findsOneWidget);
+  });
+
+  test('fetching has its own status text', () async {
+    final flow = DownloadFlow(FakeDownloader())..state = DownloadState.fetching;
     expect(flow.statusText, 'Getting video info…');
   });
 }

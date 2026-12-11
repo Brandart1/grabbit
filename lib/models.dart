@@ -2,6 +2,10 @@ import 'dart:convert';
 
 /// First http(s) URL in [text], with trailing punctuation removed.
 /// Share text from TikTok/Instagram/YouTube often has words around the link.
+///
+/// The share pop-up extracts the link natively (`Urls.extract` in Urls.kt) so the
+/// download can start before Flutter is up. Keep the two in step; both are
+/// tested with the same cases.
 String? extractUrl(String? text) {
   if (text == null) return null;
   final m = RegExp(r'https?://[^\s<>"]+', caseSensitive: false).firstMatch(text);
@@ -32,7 +36,8 @@ enum VideoFormat {
 }
 
 enum Quality {
-  best('best', 'Best'),
+  max('max', 'Max (any codec)'),
+  best('best', 'Best (most compatible)'),
   p1080('1080', '1080p'),
   p720('720', '720p'),
   smallest('smallest', 'Smallest');
@@ -121,11 +126,18 @@ class HistoryEntry {
   }
 }
 
-const maxHistory = 30;
+/// One line under the quality choice, in Settings and on the Grab page.
+const qualityHint = 'Max can be 4K, but may not play everywhere.';
+
+/// Shown when "keep a copy" was on but the copy could not be saved.
+const copyFailedText = "Couldn't save a copy to your gallery.";
 
 /// Friendly text for an error code from the native side.
 String friendlyError(String? code) => switch (code) {
-      'private' => 'This video is private or has been removed, so Grabbit cannot get it.',
+      'private' => 'This video is private, so Grabbit cannot get it.',
+      'unavailable' =>
+        "This video isn't available anymore. It may have been deleted or made private.",
+      'storage' => 'Your phone is out of storage space.',
       'unsupported' => "Grabbit doesn't know how to download from this link.",
       'network' => 'No connection. Check your internet and try again.',
       'login_required' =>

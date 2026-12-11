@@ -28,6 +28,7 @@ import androidx.core.content.ContextCompat
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -35,6 +36,13 @@ import java.util.concurrent.Executors
 /**
  * Foreground service (type dataSync) that runs the yt-dlp downloads, shows a
  * progress notification with a cancel action and reports to [ProgressBus].
+ *
+ * The service owns the result of every download: it writes the History entry and,
+ * when the UI that started the download cannot present it (pop-up left with Home,
+ * a newer share took the pop-up over, activity destroyed), posts a "Download
+ * finished" notification with a Share action. After the last download it updates
+ * yt-dlp when that is due ([YtdlpUpdate]).
+ *
  * Usage of youtubedl-android follows its README and Seal
  * (github.com/JunkFood02/Seal, GPLv3) as reference; no code was copied.
  */
@@ -46,7 +54,11 @@ class DownloadService : Service() {
         val format: String,
         val quality: String,
         val keepCopy: Boolean,
+        owner: GrabbitActivity?,
     ) {
+        /** The activity whose Flutter UI started this download, while it exists. */
+        val owner = WeakReference(owner)
+
         @Volatile var cancelled = false
         @Volatile var state = "queued"
         @Volatile var progress = -1.0
@@ -58,6 +70,7 @@ class DownloadService : Service() {
     companion object {
         private const val TAG = "GrabbitDownload"
         private const val CHANNEL_ID = "downloads"
+        private const val RESULT_CHANNEL_ID = "results"
         private const val NOTIFICATION_ID = 1
         private const val ACTION_RUN = "io.github.brandart1.grabbit.RUN"
         private const val ACTION_CANCEL = "io.github.brandart1.grabbit.CANCEL"
@@ -77,8 +90,10 @@ class DownloadService : Service() {
             format: String,
             quality: String,
             keepCopy: Boolean,
+            owner: GrabbitActivity? = null,
         ): String {
-            val task = Task(UUID.randomUUID().toString(), url, format, quality, keepCopy)
+            val task =
+                Task(UUID.randomUUID().toString(), url, format, quality, keepCopy, owner)
             tasks[task.id] = task
             order.add(task.id)
             emit(task, force = true)
@@ -115,6 +130,8 @@ class DownloadService : Service() {
             filePath: String? = null,
             mimeType: String? = null,
             savedUri: String? = null,
+            copyError: String? = null,
+            notified: Boolean = false,
             errorCode: String? = null,
             errorMessage: String? = null,
         ) {
@@ -131,6 +148,8 @@ class DownloadService : Service() {
                     "filePath" to filePath,
                     "mimeType" to mimeType,
                     "savedUri" to savedUri,
+                    "copyError" to copyError,
+                    "notified" to notified,
                     "errorCode" to errorCode,
                     "errorMessage" to errorMessage,
                 )
@@ -143,6 +162,10 @@ class DownloadService : Service() {
     }
     private var lastNotification = 0L
 
+    /** Written on the main thread. True while the yt-dlp update after the last download runs. */
+    @Volatile
+    private var updating = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -152,6 +175,11 @@ class DownloadService : Service() {
                 NotificationChannel(CHANNEL_ID, "Downloads", NotificationManager.IMPORTANCE_LOW)
                     .apply { setShowBadge(false) }
             )
+            notificationManager.createNotificationChannel(
+                NotificationChannel(
+                    RESULT_CHANNEL_ID, "Finished downloads", NotificationManager.IMPORTANCE_DEFAULT,
+                )
+            )
         }
     }
 
@@ -159,7 +187,7 @@ class DownloadService : Service() {
         when (intent?.action) {
             ACTION_CANCEL -> {
                 intent.getStringExtra(EXTRA_TASK_ID)?.let(::cancel)
-                if (tasks.isEmpty()) stopNow()
+                stopIfIdle()
             }
             ACTION_RUN -> {
                 // Must be called within a few seconds of startForegroundService().
@@ -174,9 +202,9 @@ class DownloadService : Service() {
                 if (foreground.isFailure) {
                     Log.e(TAG, "startForeground failed", foreground.exceptionOrNull())
                 }
-                if (task != null) workers.execute { run(task) } else if (tasks.isEmpty()) stopNow()
+                if (task != null) workers.execute { run(task) } else stopIfIdle()
             }
-            else -> if (tasks.isEmpty()) stopNow()
+            else -> stopIfIdle()
         }
         return START_NOT_STICKY
     }
@@ -185,6 +213,32 @@ class DownloadService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         tasks.keys.toList().forEach(::cancel)
         stopNow()
+    }
+
+    private fun stopIfIdle() {
+        if (tasks.isEmpty() && !updating) stopNow()
+    }
+
+    /**
+     * Main thread, after a download ended. With nothing left to do the service
+     * stops, unless yt-dlp is due for its daily update: then it stays in the
+     * foreground for that first, so share-only users get updates too. The result of
+     * the download was already delivered, so this never delays the share sheet.
+     */
+    private fun onTaskEnded() {
+        if (tasks.isNotEmpty()) return updateNotification(force = true)
+        if (updating) return
+        if (!UpdateClock.isDue(this)) return stopNow()
+        updating = true
+        runCatching { notificationManager.notify(NOTIFICATION_ID, buildNotification()) }
+        Ytdl.io.execute {
+            runCatching { YtdlpUpdate.run(this, YtdlpUpdate.Mode.AUTO) }
+                .onFailure { Log.w(TAG, "yt-dlp update failed", it) }
+            main.post {
+                updating = false
+                if (tasks.isEmpty()) stopNow() else updateNotification(force = true)
+            }
+        }
     }
 
     private fun stopNow() {
@@ -212,31 +266,43 @@ class DownloadService : Service() {
             dir.mkdirs()
             meta.mkdirs()
 
-            val request = YoutubeDLRequest(task.url)
-            request.addCommands(
-                listOf(
-                    "--no-playlist",
-                    "--no-mtime",
-                    "--restrict-filenames",
-                    "--socket-timeout", "30",
-                    // Without --cache-dir youtubedl-android adds --no-cache-dir, so yt-dlp
-                    // would fetch YouTube's player JS and re-solve its challenges (in QuickJS)
-                    // on every run. A persistent cache makes repeat downloads start much faster.
-                    "--cache-dir", Storage.ytdlpCacheDir(this).absolutePath,
-                    // Download fragmented formats (HLS/DASH) 4 fragments at a time.
-                    "--concurrent-fragments", "4",
-                    "--retries", "3",
-                    "-P", dir.absolutePath,
-                    // Title (cut to 60 bytes) plus id, so the name is never empty.
-                    "-o", "%(title).60B_%(id).24B.%(ext)s",
-                    // Unlike --print these do not switch yt-dlp to quiet/simulate mode.
-                    "--print-to-file", "before_dl:%(title)s", titleFile.absolutePath,
-                    "--print-to-file", "after_move:%(filepath)s", pathFile.absolutePath,
-                ) + Formats.args(task.format, task.quality)
-            )
-
-            YoutubeDL.getInstance().execute(request, task.id) { progress, eta, line ->
-                onOutput(task, progress, eta, line, titleFile)
+            var mkvFallback = false
+            var triedUpdate = false
+            while (true) {
+                try {
+                    download(task, dir, titleFile, pathFile, mkvFallback)
+                    break
+                } catch (e: Throwable) {
+                    if (task.cancelled || e is YoutubeDL.CanceledException ||
+                        e is InterruptedException
+                    ) throw e
+                    val raw = e.message ?: ""
+                    val retry = when {
+                        // "Max" asked for an MP4 that ffmpeg could not write: keep the
+                        // quality and settle for mkv (the streams are already on disk).
+                        !mkvFallback && Formats.canFallBackToMkv(task.format, task.quality) &&
+                            Errors.isPostprocessing(raw) -> {
+                            mkvFallback = true
+                            true
+                        }
+                        // Sites change; an outdated yt-dlp is the usual reason for these
+                        // two. Try again once if a newer version could be installed.
+                        !triedUpdate && errorCode(raw).let { it == "unknown" || it == "unsupported" } -> {
+                            triedUpdate = true
+                            Log.w(TAG, "download failed, checking for a newer yt-dlp", e)
+                            runCatching { YtdlpUpdate.run(this, YtdlpUpdate.Mode.AFTER_FAILURE) }
+                                .getOrNull() == YtdlpUpdate.Result.UPDATED
+                        }
+                        else -> false
+                    }
+                    if (!retry) throw e
+                    if (task.cancelled) throw YoutubeDL.CanceledException()
+                    task.state = "fetching"
+                    task.progress = -1.0
+                    task.eta = -1
+                    emit(task, force = true)
+                    updateNotification(force = true)
+                }
             }
             if (task.cancelled) throw YoutubeDL.CanceledException()
             readTitle(task, titleFile)
@@ -247,21 +313,38 @@ class DownloadService : Service() {
 
             task.state = "processing"
             var savedUri: String? = null
+            var copyError: String? = null
             if (task.keepCopy) {
                 emit(task, force = true)
-                savedUri = runCatching { copyToGallery(file, mime) }
-                    .onFailure { Log.e(TAG, "gallery copy failed", it) }
-                    .getOrNull()
+                try {
+                    savedUri = copyToGallery(file, mime)
+                    if (savedUri == null) copyError = "permission_denied"
+                } catch (e: Exception) {
+                    Log.e(TAG, "gallery copy failed", e)
+                    copyError = "failed"
+                }
             }
 
             keepDir = true
+            // History first: a UI that reloads it on "done" must already find the entry.
+            runCatching {
+                HistoryStore.add(
+                    this, task.title ?: Urls.host(task.url), task.url, file.absolutePath, mime,
+                    task.format,
+                )
+            }.onFailure { Log.e(TAG, "history write failed", it) }
+
             task.state = "done"
             task.progress = 100.0
             task.eta = 0
             finishTask(task)
+            val presented = task.owner.get()?.canPresent(task.id) == true
             emit(task, force = true, filePath = file.absolutePath, mimeType = mime,
-                savedUri = savedUri)
-            if (!ProgressBus.hasListeners) notifyResult(task, "Download finished")
+                savedUri = savedUri, copyError = copyError, notified = !presented)
+            if (!presented) {
+                notifyDone(task, file, mime, copyError != null)
+                tellOwner(task)
+            }
         } catch (e: YoutubeDL.CanceledException) {
             reportCancelled(task)
         } catch (e: InterruptedException) {
@@ -272,14 +355,15 @@ class DownloadService : Service() {
             } else {
                 Log.e(TAG, "download failed", e)
                 val raw = e.message ?: e.javaClass.simpleName
-                val code = when {
-                    !isOnline() -> "network"
-                    else -> Errors.code(raw)
-                }
                 task.state = "error"
                 finishTask(task)
-                emit(task, force = true, errorCode = code, errorMessage = Errors.details(raw))
-                if (!ProgressBus.hasListeners) notifyResult(task, "Download failed")
+                val presented = task.owner.get()?.canPresent(task.id) == true
+                emit(task, force = true, notified = !presented, errorCode = errorCode(raw),
+                    errorMessage = Errors.details(raw))
+                if (!presented) {
+                    notifyFailed(task)
+                    tellOwner(task)
+                }
             }
         } finally {
             finishTask(task)
@@ -287,8 +371,56 @@ class DownloadService : Service() {
             if (!keepDir) dir.deleteRecursively()
             // On the main thread, like start(): no new task can slip in between the
             // emptiness check and stopSelf().
-            main.post { if (tasks.isEmpty()) stopNow() else updateNotification(force = true) }
+            main.post { onTaskEnded() }
         }
+    }
+
+    /** One yt-dlp run. No yt-dlp update can start while it is running. */
+    private fun download(
+        task: Task, dir: File, titleFile: File, pathFile: File, mkvFallback: Boolean,
+    ) {
+        val request = YoutubeDLRequest(task.url)
+        request.addCommands(
+            listOf(
+                "--no-playlist",
+                "--no-mtime",
+                "--restrict-filenames",
+                "--socket-timeout", "30",
+                // Without --cache-dir youtubedl-android adds --no-cache-dir, so yt-dlp
+                // would fetch YouTube's player JS and re-solve its challenges (in QuickJS)
+                // on every run. A persistent cache makes repeat downloads start much faster.
+                "--cache-dir", Storage.ytdlpCacheDir(this).absolutePath,
+                // Download fragmented formats (HLS/DASH) 4 fragments at a time.
+                "--concurrent-fragments", "4",
+                "--retries", "3",
+                "-P", dir.absolutePath,
+                // Title (cut to 60 bytes) plus id, so the name is never empty.
+                "-o", "%(title).60B_%(id).24B.%(ext)s",
+                // Unlike --print these do not switch yt-dlp to quiet/simulate mode.
+                "--print-to-file", "before_dl:%(title)s", titleFile.absolutePath,
+                "--print-to-file", "after_move:%(filepath)s", pathFile.absolutePath,
+            ) + Formats.args(task.format, task.quality, mkvFallback)
+        )
+        if (!YtdlpUpdate.downloadStarting { task.cancelled }) throw YoutubeDL.CanceledException()
+        try {
+            YoutubeDL.getInstance().execute(request, task.id) { progress, eta, line ->
+                onOutput(task, progress, eta, line, titleFile)
+            }
+        } finally {
+            YtdlpUpdate.downloadFinished()
+        }
+    }
+
+    /** A full disk is reported as such even offline; otherwise offline means "network". */
+    private fun errorCode(raw: String): String {
+        val code = Errors.code(raw)
+        return if (code != "storage" && !isOnline()) "network" else code
+    }
+
+    /** Lets the owning activity react to its result having gone to a notification. */
+    private fun tellOwner(task: Task) {
+        val owner = task.owner.get() ?: return
+        main.post { owner.onResultNotified(task.id) }
     }
 
     private fun reportCancelled(task: Task) {
@@ -415,7 +547,9 @@ class DownloadService : Service() {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openAppIntent())
         if (task == null) {
-            return builder.setContentTitle("Grabbit").setProgress(0, 0, true).build()
+            return builder.setContentTitle("Grabbit")
+                .setContentText(if (updating) "Updating the downloader…" else null)
+                .setProgress(0, 0, true).build()
         }
         val status = when (task.state) {
             "queued" -> "Waiting…"
@@ -449,12 +583,46 @@ class DownloadService : Service() {
         runCatching { notificationManager.notify(NOTIFICATION_ID, buildNotification()) }
     }
 
-    /** Shown only when no Flutter UI is listening (e.g. the share dialog was closed). */
-    private fun notifyResult(task: Task, text: String) {
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+    /**
+     * "Download finished": tap opens the file, the Share action opens the share
+     * sheet. Activities are started straight from the notification (no service or
+     * receiver in between, which Android 12+ blocks), with a read grant on the
+     * FileProvider uri.
+     */
+    private fun notifyDone(task: Task, file: File, mime: String, copyFailed: Boolean) {
+        runCatching {
+            val code = task.id.hashCode()
+            val view = FileShare.view(this, file, mime)
+            val open =
+                if (view.resolveActivity(packageManager) != null) {
+                    PendingIntent.getActivity(this, code, view, pendingFlags())
+                } else {
+                    openAppIntent()
+                }
+            val share = PendingIntent.getActivity(
+                this, code, FileShare.chooser(this, file, mime), pendingFlags(),
+            )
+            val text =
+                if (copyFailed) "Download finished. Couldn't save a copy to your gallery."
+                else "Download finished"
+            val notification = NotificationCompat.Builder(this, RESULT_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle(task.title ?: "Grabbit")
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setAutoCancel(true)
+                .setContentIntent(open)
+                .addAction(android.R.drawable.ic_menu_share, "Share", share)
+                .build()
+            notificationManager.notify(code, notification)
+        }.onFailure { Log.e(TAG, "result notification failed", it) }
+    }
+
+    private fun notifyFailed(task: Task) {
+        val notification = NotificationCompat.Builder(this, RESULT_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_notify_error)
             .setContentTitle(task.title ?: "Grabbit")
-            .setContentText(text)
+            .setContentText("Download failed")
             .setAutoCancel(true)
             .setContentIntent(openAppIntent())
             .build()

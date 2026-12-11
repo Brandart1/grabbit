@@ -7,23 +7,40 @@ Both sides must match this file. Change it together with the code.
 - `ShareActivity` (share target for `ACTION_SEND` `text/plain`) is a `FlutterActivity` with a translucent theme
   (`BackgroundMode.transparent`) that runs Dart entrypoint **`shareMain`** (`@pragma('vm:entry-point') void shareMain()` in `lib/main.dart`).
   Dart draws a small centered dialog card over a dimmed background.
+  The **native side starts the download** in `onCreate` / `onNewIntent`, before the Flutter engine is up
+  (see "Share flow" below); Dart attaches to it with `getShareTask`.
 
 ## MethodChannel `io.github.brandart1.grabbit/downloader`
 | method | args | returns |
 |---|---|---|
-| `getSharedText` | – | `String?` the `EXTRA_TEXT` of the share intent (null when not a share launch) |
-| `startDownload` | `{url: String, format: "mp4"\|"webm"\|"m4a"\|"mp3", quality: "best"\|"1080"\|"720"\|"smallest", keepCopy: bool}` | `String` taskId. Download runs in a foreground service. |
+| `getShareTask` | – | `null` when not a share launch, else `{url: String?, taskId: String?, event: Map?}`: `url` = the link found in the shared text (null → Dart shows "couldn't find a link"); `taskId` = the download the native side already started for it (null → Dart starts one with `startDownload`); `event` = that task's newest progress event (same map as on the EventChannel; it may already be `done`/`error`). Dart must listen to the EventChannel **before** calling this, so nothing is missed in between. |
+| `startDownload` | `{url: String, format: "mp4"\|"webm"\|"m4a"\|"mp3", quality: "max"\|"best"\|"1080"\|"720"\|"smallest", keepCopy: bool}` | `String` taskId. Download runs in a foreground service. The calling activity becomes the task's owner (see "Who presents the result"). |
 | `cancelDownload` | `{taskId: String}` | `null` |
 | `shareFile` | `{path: String, mimeType: String}` | `null`; opens the system share sheet (FileProvider URI) |
 | `openFile` | `{path: String, mimeType: String}` | `null`; `ACTION_VIEW` (used from history) |
 | `fileExists` | `{path: String}` | `bool` |
-| `updateYtDlp` | – | `String` `"updated"` \| `"up_to_date"`; throws `PlatformException(code: "update_failed")` |
+| `getHistory` | – | `String` JSON array, newest first, of `{title, url, path, mimeType, format, date}` (`date` = local ISO-8601 without zone). The history is owned and written by the native side. |
+| `removeHistory` | `{path: String}` | `String` the new history JSON |
+| `showToast` | `{message: String}` | `null`; a system toast (stays visible over the share sheet) |
+| `updateYtDlp` | – | `String` `"updated"` \| `"up_to_date"` (manual button, always checks); throws `PlatformException(code: "update_failed")`, or `code: "busy"` while a download (or another update) is running |
+| `autoUpdateYtDlp` | – | `String` `"updated"` \| `"up_to_date"` \| `"skipped"` (not due, or a download is running); the once-a-day update, see "yt-dlp updates"; throws `update_failed` |
 | `getYtDlpVersion` | – | `String?` |
 | `requestNotificationPermission` | – | `bool` granted (Android 13+; true below) |
 | `getSupportedAbis` | – | `List<String>` `Build.SUPPORTED_ABIS`, most preferred first (e.g. `["arm64-v8a", "armeabi-v7a"]`); the in-app updater picks the release APK `grabbit-<tag>-<abi>.apk` for the first one that has an asset |
 | `finish` | – | `null`; closes the calling activity (used by the share dialog) |
 
-Extracting the URL from shared text is done in **Dart** (first `https?://` match).
+`getSharedText` (v1.0.0) is gone; `getShareTask` replaces it.
+
+### Native → Dart (same MethodChannel)
+| method | args | meaning |
+|---|---|---|
+| `shareChanged` | – | Only in `ShareActivity`: a new link was shared into the pop-up that is already open. Dart calls `getShareTask` again and shows the new download. |
+
+### Extracting the URL
+First `https?://[^\s<>"]+` match (case-insensitive, `\s` = ECMAScript whitespace), trailing `.,;:!?)]}>'"…` removed,
+and the result must be longer than `https://`. Implemented twice with the same rules: Dart `extractUrl`
+(`lib/models.dart`, Grab page) and Kotlin `Urls.extract` (`Urls.kt`, share pop-up). Both have the same test cases
+(`test/logic_test.dart`, `UrlsTest.kt`); change them together.
 
 ## EventChannel `io.github.brandart1.grabbit/progress`
 Broadcast stream of maps, one per state change / progress tick:
@@ -37,24 +54,84 @@ Broadcast stream of maps, one per state change / progress tick:
   filePath: String?,       // on done: absolute path in app storage (shareable via FileProvider)
   mimeType: String?,       // on done
   savedUri: String?,       // on done, if keepCopy: MediaStore uri of the gallery/Downloads copy
-  errorCode: "private" | "unsupported" | "network" | "login_required" | "cancelled" | "unknown" | null,
+  copyError: "permission_denied" | "failed" | null,
+                           // on done: set exactly when keepCopy was asked for and savedUri is null
+  notified: bool,          // on done/error: true = the owner UI could not present the result, so a
+                           // notification was posted; Dart must not open the share sheet then
+  errorCode: "private" | "unavailable" | "unsupported" | "network" | "login_required" | "storage"
+           | "cancelled" | "unknown" | null,
   errorMessage: String?    // raw last line(s) from yt-dlp, for a "details" expander
 }
 ```
 "fetching" = yt-dlp is starting and extracting the video info (before the first `[download]` line).
 "processing" = yt-dlp finished downloading, ffmpeg merging/converting.
 
+### Error codes
+Checked in this order (first match wins) on yt-dlp's output, in `Errors.code` (`Formats.kt`); texts in `friendlyError` (`lib/models.dart`):
+1. `storage` – "No space left on device" / ENOSPC. "Your phone is out of storage space."
+2. `private` – private video/account, members-only.
+3. `network` – cannot connect, timeouts (also: any other error while the phone is offline).
+4. `login_required` – login, cookies, age check, "content is not available … login required".
+5. `unsupported` – unsupported URL, no video in the post.
+6. `unavailable` – "video unavailable", "has been removed/deleted", "does not exist", "no longer available", HTTP 404/410
+   (but not "requested format is not available" or a country block). "This video isn't available anymore. It may have been deleted or made private."
+7. `unknown` – everything else.
+
 ## Formats
 - mp4: prefer H.264/AAC in MP4 (plays everywhere, WhatsApp-friendly); merge to mp4.
 - webm: best webm.
 - m4a / mp3: audio only, extract audio (`-x --audio-format`).
-- quality caps height (`best` = no cap, `smallest` = worst video that still has audio).
+- quality: `max` \| `best` \| `1080` \| `720` \| `smallest`.
+  - `best` ("Best (most compatible)", the default) = no height cap, but for mp4 H.264 comes before resolution, so YouTube tops out at 1080p.
+  - `max` ("Max (any codec)") = resolution first (`-S res,vcodec:h264,acodec:aac`), H.264/AAC only as tie-breakers; mp4 still ends up
+    as MP4 (merge/remux; VP9 or AV1 video inside, which not every app plays). If ffmpeg cannot write that MP4, the download is retried once
+    as mkv. For webm, `max` is the same as `best` (the best resolution webm). Audio formats ignore quality (Dart sends `best`).
+  - `1080` / `720` cap the height; `smallest` = worst video that still has audio.
 
-## Implementation notes (native, 2026-12-11)
+## Share flow (native start)
+1. `ShareActivity.onCreate` (before the Flutter engine exists) and `onNewIntent`: take `EXTRA_TEXT`, extract the URL natively,
+   read the default settings and call the service. The pop-up activity is the task's owner.
+2. Settings storage: Dart saves them with `shared_preferences` (`lib/store.dart`); native reads the same storage read-only
+   (`FlutterPrefs` in `Prefs.kt`): file `FlutterSharedPreferences`, keys `flutter.format` (String), `flutter.quality` (String),
+   `flutter.keepCopy` (Boolean). Unknown or missing values fall back to mp4 / best / false on both sides; audio formats use quality `best`.
+3. Dart `shareMain` listens to the EventChannel, calls `getShareTask` and follows that task (progress, Cancel via `cancelDownload`).
+   No URL → the Dart "couldn't find a link" message. Retry after an error → Dart `startDownload` (the pop-up then presents the new task).
+4. A second share while the pop-up is open: native starts the new download, the pop-up presents the new task and Dart gets `shareChanged`.
+   The earlier download keeps running; its result goes to History and a notification.
+
+## Who presents the result
+The service owns the result of every download:
+- On success it writes the History entry itself (before the `done` event). Dart never writes history.
+- Each task has an owner: the activity that started it (`ShareActivity` for shared links, otherwise the activity whose Dart called `startDownload`).
+  When the task ends, the owner "can present" if it is started (between `onStart` and `onStop`), not finishing, and still showing that task
+  (for the pop-up: no newer share took it over).
+  - Can present → `notified: false`. The pop-up's Dart calls `shareFile` and `finish`; the Grab page shows its result card.
+  - Cannot (Home pressed, screen off, newer share, activity destroyed) → `notified: true` and a notification in channel "Finished downloads":
+    "Download finished" with a **Share** action (share sheet) and tap → opens the file (or the app if no player is installed);
+    for errors "Download failed", tap → app. A pop-up that is still alive in the background for that task is closed.
+- `copyError`: the pop-up shows "Couldn't save a copy to your gallery." as a toast (`showToast`) right before the share sheet; the Grab page
+  shows it on the result card; the notification text includes it.
+
+## yt-dlp updates
+- One timestamp pair, native (`UpdateClock`, SharedPreferences file `grabbit`): last success and last attempt.
+  An automatic update is due 24 h after the last success and not within 1 h of the last attempt.
+- After a download ends and no other task is left, the service runs the update if due (stable channel), staying in the foreground
+  ("Updating the downloader…") until it is done. The result of the download was delivered before, so the share sheet is not delayed.
+- `autoUpdateYtDlp` (Dart, when the full app opens) uses the same clock, so nothing updates twice. `updateYtDlp` (button) always checks and resets the clock.
+- An update never runs while a yt-dlp process is active (read/write lock in `YtdlpUpdate`): automatic updates are skipped, the button gets `busy`.
+  A download that starts during an update waits in `fetching` until it is installed.
+- If a download fails with `unknown` or `unsupported`, no other download is running and the last update attempt is more than 1 h ago,
+  the service checks for an update; if a newer yt-dlp was installed, it retries the download once (state goes back to `fetching`).
+
+## Implementation notes (native, 2026-12-11, updated for v1.0.1)
 - webm is real webm only where the site offers it (YouTube). Otherwise the file is the site's native container, so `mimeType` and the extension follow the actual file.
 - Files are in `filesDir/downloads/<taskId>/…` with ASCII-only names and are deleted after 7 days.
-- A new EventChannel listener gets the latest event of each unfinished task replayed.
+- A new EventChannel listener gets the latest event of each unfinished task replayed. The last event of the 16 most recently
+  finished tasks is kept for `getShareTask`.
+- History: SharedPreferences file `grabbit`, key `history` (max 30 entries, one per file path). On first use the v1.0.0 history
+  (`flutter.history` in `FlutterSharedPreferences`, written by Dart then) is imported.
 - For video+audio downloads, `progress` runs 0→100 once per stream, then `processing`.
-- Extra PlatformException codes: `bad_args`, `file_missing`, `no_app`, `native_error`.
-- keepCopy on Android 7–9 asks for WRITE_EXTERNAL_STORAGE. If denied, or if the copy fails, `done` arrives with `savedUri: null` (not an error).
-- If no Flutter UI is listening when a download ends, a notification is posted.
+- Extra PlatformException codes: `bad_args`, `file_missing`, `no_app`, `native_error`, `busy`.
+- keepCopy on Android 7–9 asks for WRITE_EXTERNAL_STORAGE. If denied, or if the copy fails, `done` arrives with `savedUri: null`
+  and `copyError` set (not an error).
+- JVM unit tests for `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`: `cd android && ./gradlew :app:testDebugUnitTest`.

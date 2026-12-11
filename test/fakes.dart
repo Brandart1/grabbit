@@ -1,17 +1,27 @@
 import 'dart:async';
 
 import 'package:grabbit/downloader.dart';
+import 'package:grabbit/models.dart';
 
 class FakeDownloader implements Downloader {
   final controller = StreamController<DownloadEvent>.broadcast();
-  String? sharedText;
+
+  /// What getShareTask answers; null = not a share launch.
+  ShareTask? shareTask;
   final calls = <String>[];
   Map<String, Object?>? lastStart;
+
+  /// The native-owned history (JSON, like the channel returns it).
+  String history = '[]';
+  Object? updateError;
+  void Function()? shareChanged;
 
   @override
   Stream<DownloadEvent> get events => controller.stream;
   @override
-  Future<String?> getSharedText() async => sharedText;
+  Future<ShareTask?> getShareTask() async => shareTask;
+  @override
+  set onShareChanged(void Function()? callback) => shareChanged = callback;
   @override
   Future<String> startDownload({required String url, required String format, required String quality, required bool keepCopy}) async {
     calls.add('start');
@@ -20,7 +30,7 @@ class FakeDownloader implements Downloader {
   }
 
   @override
-  Future<void> cancelDownload(String taskId) async => calls.add('cancel');
+  Future<void> cancelDownload(String taskId) async => calls.add('cancel:$taskId');
   @override
   Future<void> shareFile(String path, String mimeType) async => calls.add('share:$path:$mimeType');
   @override
@@ -28,7 +38,31 @@ class FakeDownloader implements Downloader {
   @override
   Future<bool> fileExists(String path) async => true;
   @override
-  Future<String> updateYtDlp() async => 'up_to_date';
+  Future<String> getHistory() async {
+    calls.add('getHistory');
+    return history;
+  }
+
+  @override
+  Future<String> removeHistory(String path) async {
+    calls.add('removeHistory:$path');
+    history = HistoryEntry.encodeList(
+      HistoryEntry.decodeList(history).where((e) => e.path != path).toList(),
+    );
+    return history;
+  }
+
+  @override
+  Future<void> showToast(String message) async => calls.add('toast:$message');
+  @override
+  Future<String> updateYtDlp() async {
+    calls.add('updateYtDlp');
+    if (updateError != null) throw updateError!;
+    return 'up_to_date';
+  }
+
+  @override
+  Future<void> autoUpdateYtDlp() async => calls.add('autoUpdateYtDlp');
   @override
   Future<String?> getYtDlpVersion() async => '2026.01.01';
   @override

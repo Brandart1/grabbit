@@ -22,6 +22,10 @@ Future<void> main() async {
 @pragma('vm:entry-point')
 Future<void> shareMain() async {
   WidgetsFlutterBinding.ensureInitialized();
-  final store = await Store.open();
-  runApp(ShareApp(downloader: ChannelDownloader(), store: store));
+  // No waiting for the settings here: the native side has already started the
+  // download with them; Dart only needs them for a Retry.
+  runApp(ShareApp(
+    downloader: ChannelDownloader(),
+    loadSettings: () async => (await Store.open()).loadSettings(),
+  ));
 }

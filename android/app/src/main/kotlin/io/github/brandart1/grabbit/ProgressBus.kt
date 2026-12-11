@@ -13,6 +13,10 @@ object ProgressBus {
     private val main = Handler(Looper.getMainLooper())
     private val sinks = LinkedHashSet<EventChannel.EventSink>() // main thread only
     private val latest = ConcurrentHashMap<String, Map<String, Any?>>() // unfinished tasks
+    // The last event of recently finished tasks, for a UI that attaches late
+    // (the share pop-up's Flutter engine starts after the native download).
+    private val finished = LinkedHashMap<String, Map<String, Any?>>()
+    private const val KEEP_FINISHED = 16
 
     @Volatile
     var hasListeners = false
@@ -31,10 +35,21 @@ object ProgressBus {
         hasListeners = sinks.isNotEmpty()
     }
 
+    /** The newest event of [taskId], also after it finished; null if unknown. */
+    fun snapshot(taskId: String): Map<String, Any?>? =
+        latest[taskId] ?: synchronized(finished) { finished[taskId] }
+
     fun emit(event: Map<String, Any?>) {
         val taskId = event["taskId"] as String
         when (event["state"]) {
-            "done", "error", "cancelled" -> latest.remove(taskId)
+            "done", "error", "cancelled" -> {
+                // Into `finished` first, so snapshot() never sees a gap.
+                synchronized(finished) {
+                    finished[taskId] = event
+                    while (finished.size > KEEP_FINISHED) finished.remove(finished.keys.first())
+                }
+                latest.remove(taskId)
+            }
             else -> latest[taskId] = event
         }
         main.post { sinks.toList().forEach { it.success(event) } }
