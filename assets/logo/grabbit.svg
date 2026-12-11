@@ -7,7 +7,7 @@
     </mask>
     <mask id="eye" maskUnits="userSpaceOnUse" x="-50" y="-50" width="200" height="200">
       <rect x="-50" y="-50" width="200" height="200" fill="#fff"/>
-      <circle cx="41.5" cy="56" r="4.8" fill="#000"/><circle cx="60.9" cy="43.3" r="1.0" fill="#000"/><path d="M41.5 53.1 V58.4 M39.2 56.2 L41.5 58.6 L43.8 56.2" fill="none" stroke="#fff" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="41" cy="56" r="3.5" fill="#000"/><circle cx="40.0" cy="55.0" r="0.85" fill="#fff"/><path d="M61.62 41.26 C59.5 46.37 58.5 50 58.5 57.5 M55.2 54.2 L58.5 57.5 L61.8 54.2 M53.9 61.6 H63.1" fill="none" stroke="#000" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
     </mask>
   </defs>
   <g transform="translate(54.000 54.000) scale(0.9767) translate(-54.750 -42.200)"><g mask="url(#eye)" fill="#F57C1F">
