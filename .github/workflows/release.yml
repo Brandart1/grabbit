@@ -1,0 +1,139 @@
+name: Release
+
+# Same scheme as better-betteruntis: tags vX.Y.Z[-alpha[.N]|-beta[.N]].
+# Alphas are pre-releases; betas and stable become "Latest".
+#
+# Release signing needs four repository secrets (the job refuses to publish
+# a debug-signed APK without them):
+#   ANDROID_KEYSTORE_BASE64   base64 of the release keystore (.jks)
+#   ANDROID_KEYSTORE_PASSWORD keystore password
+#   ANDROID_KEY_ALIAS         key alias
+#   ANDROID_KEY_PASSWORD      key password
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build and release, e.g. v0.1.0-alpha.1"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: "3.47.9"
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  GRABBIT_CHANNEL: ${{ contains(github.event.inputs.tag || github.ref_name, '-alpha') && 'alpha' || (contains(github.event.inputs.tag || github.ref_name, '-beta') && 'beta' || 'stable') }}
+
+jobs:
+  version:
+    name: Tag matches pubspec version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TAG }}
+      - name: Tag format
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta)(\.[0-9]+)?)?$'; then
+            echo "::error::Unexpected tag format: $TAG"; exit 1
+          fi
+      - name: Compare
+        run: |
+          V=$(sed -n 's/^version: *\([^+]*\)+.*/\1/p' pubspec.yaml)
+          T=${TAG#v}; T=${T%%-*}
+          echo "pubspec $V, tag $TAG"
+          if [ "$V" != "$T" ]; then
+            echo "::error::Tag $TAG does not match pubspec version $V"; exit 1
+          fi
+      - name: Release notes list the changes
+        if: github.event_name == 'push'
+        run: |
+          NOTES=.github/release-notes/${TAG}.md
+          if [ ! -f "$NOTES" ] || ! grep -q '^## New in this release' "$NOTES"; then
+            echo "::error::$NOTES with a '## New in this release' section is required"; exit 1
+          fi
+
+  android:
+    name: Signed Android APKs
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Decode signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 secret missing; refusing to publish a debug-signed APK."
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+      - run: flutter pub get
+      - name: Build APKs (one per ABI)
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: flutter build apk --release --split-per-abi --dart-define=GRABBIT_CHANNEL=${{ env.GRABBIT_CHANNEL }} --dart-define=GRABBIT_TAG=${{ env.TAG }}
+      - name: Verify release signature and rename
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          for ABI in arm64-v8a armeabi-v7a x86_64; do
+            APK=build/app/outputs/flutter-apk/app-${ABI}-release.apk
+            "$APKSIGNER" verify --print-certs "$APK" | tee signer.txt
+            if grep -q "CN=Android Debug" signer.txt; then echo "::error::$APK is debug-signed"; exit 1; fi
+            mv "$APK" "grabbit-${TAG}-${ABI}.apk"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: apk
+          path: grabbit-*.apk
+
+  release:
+    name: GitHub release
+    needs: android
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: apk
+          path: dist
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          # Only alphas are pre-releases; betas and stable become "Latest".
+          PRE="--latest"
+          case "$TAG" in *-alpha*) PRE="--prerelease" ;; esac
+          NOTES=.github/release-notes/${TAG}.md
+          [ -f "$NOTES" ] || NOTES=.github/release-notes/default.md
+          if [ "$NOTES" != .github/release-notes/default.md ] && ! grep -q '^## Install' "$NOTES"; then
+            { cat "$NOTES"; echo; cat .github/release-notes/default.md; } > "$RUNNER_TEMP/notes.md"
+            NOTES="$RUNNER_TEMP/notes.md"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* $PRE --title "Grabbit $TAG" --notes-file "$NOTES"
+          fi

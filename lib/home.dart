@@ -2,16 +2,26 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'app_state.dart';
+import 'app_update.dart';
+import 'build_channel.dart';
 import 'download_flow.dart';
 import 'downloader.dart';
 import 'models.dart';
 import 'theme.dart';
+import 'update_check.dart';
+import 'update_service.dart';
 
-const repoUrl = 'https://github.com/Brandart1/grabbit';
-
-class GrabbitApp extends StatelessWidget {
-  const GrabbitApp({super.key, required this.state});
+class GrabbitApp extends StatefulWidget {
+  const GrabbitApp({super.key, required this.state, required this.updates});
   final AppState state;
+  final UpdateService updates;
+
+  @override
+  State<GrabbitApp> createState() => _GrabbitAppState();
+}
+
+class _GrabbitAppState extends State<GrabbitApp> {
+  final _navigatorKey = GlobalKey<NavigatorState>();
 
   @override
   Widget build(BuildContext context) => MaterialApp(
@@ -19,13 +29,20 @@ class GrabbitApp extends StatelessWidget {
         debugShowCheckedModeBanner: false,
         theme: buildTheme(Brightness.light),
         darkTheme: buildTheme(Brightness.dark),
-        home: HomeScreen(state: state),
+        navigatorKey: _navigatorKey,
+        builder: (context, child) => UpdateChecker(
+          service: widget.updates,
+          navigatorKey: _navigatorKey,
+          child: child!,
+        ),
+        home: HomeScreen(state: widget.state, updates: widget.updates),
       );
 }
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, required this.state});
+  const HomeScreen({super.key, required this.state, required this.updates});
   final AppState state;
+  final UpdateService updates;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -60,7 +77,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       GrabPage(state: s),
       HistoryPage(state: s),
       SettingsPage(state: s),
-      const AboutPage(),
+      AboutPage(updates: widget.updates),
     ];
     return Scaffold(
       appBar: AppBar(
@@ -438,8 +455,40 @@ class _SettingsPageState extends State<SettingsPage> {
 
 // ---------------------------------------------------------------- About
 
-class AboutPage extends StatelessWidget {
-  const AboutPage({super.key});
+class AboutPage extends StatefulWidget {
+  const AboutPage({super.key, required this.updates});
+  final UpdateService updates;
+
+  @override
+  State<AboutPage> createState() => _AboutPageState();
+}
+
+class _AboutPageState extends State<AboutPage> {
+  late final Future<AppVersion?> _version = widget.updates.appVersion();
+  bool _checking = false;
+  String? _result;
+
+  Future<void> _checkForUpdates() async {
+    setState(() {
+      _checking = true;
+      _result = null;
+    });
+    final r = await widget.updates.check();
+    if (!mounted) return;
+    setState(() {
+      _checking = false;
+      _result = switch (r.status) {
+        UpdateCheckStatus.disabled => 'Update checks are off in dev builds.',
+        UpdateCheckStatus.upToDate => "You're up to date.",
+        UpdateCheckStatus.failed =>
+          "Couldn't check for updates. Check your connection and try again.",
+        UpdateCheckStatus.available => null,
+      };
+    });
+    if (r.status == UpdateCheckStatus.available) {
+      await showUpdateDialog(context, widget.updates, r);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -448,6 +497,18 @@ class AboutPage extends StatelessWidget {
       padding: const EdgeInsets.all(16),
       children: [
         Text('Grabbit', style: t.textTheme.headlineSmall),
+        const SizedBox(height: 4),
+        FutureBuilder<AppVersion?>(
+          future: _version,
+          builder: (context, snap) {
+            final v = snap.data;
+            return Text(
+              v == null ? channelLabel() : '${v.version} · ${channelLabel()}',
+              key: const ValueKey('about-version'),
+              style: t.textTheme.bodyMedium,
+            );
+          },
+        ),
         const SizedBox(height: 8),
         const Text('Share a video link, get the video file back.'),
         const SizedBox(height: 16),
@@ -456,6 +517,21 @@ class AboutPage extends StatelessWidget {
           'Downloads go straight from your phone to the site.',
         ),
         const SizedBox(height: 16),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton.tonalIcon(
+            onPressed: _checking ? null : _checkForUpdates,
+            icon: _checking
+                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.system_update_outlined),
+            label: const Text('Check for updates'),
+          ),
+        ),
+        if (_result != null) ...[
+          const SizedBox(height: 8),
+          Text(_result!),
+        ],
+        const SizedBox(height: 8),
         ListTile(
           contentPadding: EdgeInsets.zero,
           leading: const Icon(Icons.code),

@@ -76,6 +76,9 @@ abstract class Downloader {
   Future<String> updateYtDlp();
   Future<String?> getYtDlpVersion();
   Future<bool> requestNotificationPermission();
+
+  /// The device's ABIs, most preferred first (`Build.SUPPORTED_ABIS`).
+  Future<List<String>> getSupportedAbis();
   Future<void> finish();
 }
 
@@ -136,6 +139,10 @@ class ChannelDownloader implements Downloader {
   @override
   Future<bool> requestNotificationPermission() async =>
       (await _method.invokeMethod<bool>('requestNotificationPermission')) ?? false;
+
+  @override
+  Future<List<String>> getSupportedAbis() async =>
+      (await _method.invokeListMethod<String>('getSupportedAbis')) ?? const [];
 
   @override
   Future<void> finish() => _method.invokeMethod('finish');

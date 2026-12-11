@@ -83,6 +83,7 @@ abstract class GrabbitActivity : FlutterActivity() {
                         ?: YoutubeDL.getInstance().version(applicationContext)
                 }
                 "requestNotificationPermission" -> requestNotificationPermission(result)
+                "getSupportedAbis" -> result.success(Build.SUPPORTED_ABIS.toList())
                 "finish" -> {
                     result.success(null)
                     close()

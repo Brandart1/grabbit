@@ -20,6 +20,7 @@ Both sides must match this file. Change it together with the code.
 | `updateYtDlp` | – | `String` `"updated"` \| `"up_to_date"`; throws `PlatformException(code: "update_failed")` |
 | `getYtDlpVersion` | – | `String?` |
 | `requestNotificationPermission` | – | `bool` granted (Android 13+; true below) |
+| `getSupportedAbis` | – | `List<String>` `Build.SUPPORTED_ABIS`, most preferred first (e.g. `["arm64-v8a", "armeabi-v7a"]`); the in-app updater picks the release APK `grabbit-<tag>-<abi>.apk` for the first one that has an asset |
 | `finish` | – | `null`; closes the calling activity (used by the share dialog) |
 
 Extracting the URL from shared text is done in **Dart** (first `https?://` match).

@@ -34,5 +34,7 @@ class FakeDownloader implements Downloader {
   @override
   Future<bool> requestNotificationPermission() async => false;
   @override
+  Future<List<String>> getSupportedAbis() async => ['arm64-v8a'];
+  @override
   Future<void> finish() async => calls.add('finish');
 }

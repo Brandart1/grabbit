@@ -41,6 +41,9 @@ An Android app that videos can be shared into from TikTok, Instagram (Reels) and
 ## Build
 `export ANDROID_HOME=/opt/android-sdk TAR_OPTIONS=--no-same-owner; /opt/flutter/bin/flutter build apk --split-per-abi` (the user's phone is most likely arm64-v8a).
 
+## Releases
+Same scheme as better-betteruntis: tag `vX.Y.Z[-alpha.N|-beta]`, X.Y.Z must equal the pubspec version, notes in `.github/release-notes/<tag>.md` with `## New in this release` (keep `next.md` up to date with every pushed change). `release.yml` builds signed per-ABI APKs `grabbit-<tag>-<abi>.apk`; alphas are pre-releases. The in-app updater (ported from better-betteruntis, `lib/app_update.dart` etc.) picks the asset for the device ABI and needs GitHub's SHA-256 `digest`. Release key: /root/grabbit-keys/ (outside the repo, also in the repo's Actions secrets).
+
 ## Status (2026-12-11)
 First full implementation builds (release arm64 APK ≈ 66 MB). Not yet tested on a device.
 Riskiest untested parts, check these first on the phone:
