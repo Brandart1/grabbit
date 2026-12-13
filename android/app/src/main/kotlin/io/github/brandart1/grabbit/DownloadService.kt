@@ -277,8 +277,15 @@ class DownloadService : Service() {
                 TikTok.handles(task.format)
             ) downloadViaWorker(task, dir) else null
             if (task.cancelled) throw YoutubeDL.CanceledException()
-            var file = viaWorker ?: downloadWithYtdlp(task, dir, titleFile, pathFile)
-            task.clip?.let { file = cutSection(task, file, it) }
+            // A section from yt-dlp: only that part is downloaded when possible; its
+            // range then starts near 0 in the file. TikTok files are small and complete.
+            var cut = task.clip
+            val section = if (viaWorker == null) {
+                task.clip?.let { downloadSection(task, dir, titleFile, pathFile, it) }
+            } else null
+            if (section != null) cut = section.second
+            var file = viaWorker ?: section?.first ?: downloadWithYtdlp(task, dir, titleFile, pathFile)
+            task.clip?.let { clip -> file = cutSection(task, file, cut ?: clip, clip) }
             val mime = Formats.mimeFor(file)
 
             task.state = "processing"
@@ -406,6 +413,47 @@ class DownloadService : Service() {
     }
 
     /**
+     * Downloads only [range] plus margins with yt-dlp's --download-sections (see
+     * [Sections]). Returns the file and [range] relative to it, or null after cleaning
+     * up when that failed in a way the full download might not (then the caller
+     * downloads the whole video). Errors that the full download would hit as well
+     * (private, gone, login, offline, full disk) and cancel are thrown.
+     */
+    private fun downloadSection(
+        task: Task, dir: File, titleFile: File, pathFile: File, range: ClipRange,
+    ): Pair<File, ClipRange>? {
+        Ytdl.ensureInit(this)
+        if (task.cancelled) throw YoutubeDL.CanceledException()
+        val window = Sections.window(range)
+        try {
+            download(task, dir, titleFile, pathFile, mkvFallback = false, window = window)
+            if (task.cancelled) throw YoutubeDL.CanceledException()
+            readTitle(task, titleFile)
+            val file = resolveOutput(dir, pathFile)
+                ?: throw IllegalStateException("yt-dlp finished without an output file")
+            if (!Sections.isExact(file.extension, Formats.isAudio(task.format))) {
+                throw IllegalStateException("section came as .${file.extension}; its start would not be exact")
+            }
+            return file to Sections.shift(range, window)
+        } catch (e: Throwable) {
+            if (task.cancelled || e is YoutubeDL.CanceledException || e is InterruptedException) throw e
+            val raw = e.message ?: e.javaClass.simpleName
+            if (errorCode(raw) in setOf("private", "unavailable", "login_required", "network", "storage")) {
+                throw e
+            }
+            Log.w(TAG, "section download failed, downloading the whole video", e)
+            dir.listFiles()?.forEach { it.deleteRecursively() }
+            pathFile.delete()
+            task.state = "fetching"
+            task.progress = -1.0
+            task.eta = -1
+            emit(task, force = true)
+            updateNotification(force = true)
+            return null
+        }
+    }
+
+    /**
      * The TikTok path: the `grabbit-api` Worker resolves the link, the file comes
      * straight from TikTok's CDN. Returns null on any failure (after cleaning up), so
      * the caller uses yt-dlp instead; throws only when the task was cancelled.
@@ -462,17 +510,18 @@ class DownloadService : Service() {
     }
 
     /**
-     * State "clipping": cuts [range] out of the downloaded [file] and deletes the full
-     * file. Returns the section's file (same folder, range in the name).
+     * State "clipping": cuts [range] (position in [file]) out of the downloaded [file]
+     * and deletes it. Returns the section's file (same folder, [clip], the section's
+     * position in the whole video, in the name).
      */
-    private fun cutSection(task: Task, file: File, range: ClipRange): File {
+    private fun cutSection(task: Task, file: File, range: ClipRange, clip: ClipRange): File {
         if (task.cancelled) throw YoutubeDL.CanceledException()
         task.state = "clipping"
         task.progress = 0.0
         task.eta = -1
         emit(task, force = true)
         updateNotification(force = true)
-        val out = File(file.parentFile, Clips.fileName(file.name, range, Clips.outputExtension(task.format)))
+        val out = File(file.parentFile, Clips.fileName(file.name, clip, Clips.outputExtension(task.format)))
         try {
             Clipper.clip(
                 this, file, out, range, audioOnly = Formats.isAudio(task.format),
@@ -489,9 +538,13 @@ class DownloadService : Service() {
         return out
     }
 
-    /** One yt-dlp run. No yt-dlp update can start while it is running. */
+    /**
+     * One yt-dlp run. No yt-dlp update can start while it is running. [window]: download
+     * only that part (a section); else the whole video.
+     */
     private fun download(
         task: Task, dir: File, titleFile: File, pathFile: File, mkvFallback: Boolean,
+        window: ClipRange? = null,
     ) {
         val request = YoutubeDLRequest(task.url)
         request.addCommands(
@@ -513,7 +566,8 @@ class DownloadService : Service() {
                 // Unlike --print these do not switch yt-dlp to quiet/simulate mode.
                 "--print-to-file", "before_dl:%(title)s", titleFile.absolutePath,
                 "--print-to-file", "after_move:%(filepath)s", pathFile.absolutePath,
-            ) + Formats.args(task.format, task.quality, mkvFallback, forSection = task.clip != null)
+            ) + if (window != null) Formats.sectionArgs(task.format, task.quality, window)
+            else Formats.args(task.format, task.quality, mkvFallback, forSection = task.clip != null)
         )
         if (!YtdlpUpdate.downloadStarting { task.cancelled }) throw YoutubeDL.CanceledException()
         try {
@@ -669,8 +723,11 @@ class DownloadService : Service() {
             "queued" -> "Waiting…"
             "fetching" -> "Getting video info…"
             "processing" -> "Processing…"
-            "clipping" -> if (task.progress > 0) "Cutting the section ${task.progress.toInt()} %" else "Cutting the section…"
-            else -> if (task.progress >= 0) "Downloading ${task.progress.toInt()} %" else "Downloading…"
+            "clipping" -> if (task.progress > 0) "Cutting… ${task.progress.toInt()} %" else "Cutting…"
+            else -> {
+                val what = if (task.clip != null) "Downloading section" else "Downloading"
+                if (task.progress >= 0) "$what ${task.progress.toInt()} %" else "$what…"
+            }
         }
         val others = ids.size - 1
         val indeterminate = (task.state != "running" && task.state != "clipping") || task.progress < 0
