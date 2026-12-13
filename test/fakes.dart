@@ -51,6 +51,26 @@ class FakeDownloader implements Downloader {
 
   @override
   Future<void> cancelDownload(String taskId) async => calls.add('cancel:$taskId');
+
+  /// What takeSmallCopyRequest answers (once).
+  Map<String, String?>? smallCopyRequest;
+  void Function()? smallCopyRequested;
+
+  @override
+  Future<String> startSmallCopy(String path, {String? title}) async {
+    calls.add('smallCopy:$path');
+    return 's1';
+  }
+
+  @override
+  Future<Map<String, String?>?> takeSmallCopyRequest() async {
+    final r = smallCopyRequest;
+    smallCopyRequest = null;
+    return r;
+  }
+
+  @override
+  set onSmallCopyRequested(void Function()? callback) => smallCopyRequested = callback;
   @override
   Future<void> shareFile(String path, String mimeType) async => calls.add('share:$path:$mimeType');
   @override

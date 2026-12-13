@@ -271,6 +271,9 @@ class HistoryEntry {
   /// Several files (a post): opening and sharing hand over all of them.
   bool get isMulti => files.length > 1;
 
+  /// A single video: "Share a smaller copy" is offered for it.
+  bool get canShrink => !isMulti && mimeType.startsWith('video/');
+
   String get host => hostOf(url);
 
   Map<String, dynamic> toJson() => {

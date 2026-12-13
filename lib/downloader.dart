@@ -13,6 +13,9 @@ enum DownloadState {
 
   /// Cutting the chosen section out of the downloaded file (progress 0..100).
   clipping,
+
+  /// Making a smaller copy of a finished video (progress 0..100).
+  converting,
   done,
   error,
   cancelled;
@@ -137,6 +140,18 @@ abstract class Downloader {
     String imageFormat = 'jpg',
   });
   Future<void> cancelDownload(String taskId);
+
+  /// "Share a smaller copy" of the finished video at [path] (H.264/AAC MP4 that fits
+  /// about 100 MB, made by the native service). Returns a task id; its events end
+  /// with `done` (the copy in `filePath`) like a download's.
+  Future<String> startSmallCopy(String path, {String? title});
+
+  /// A "Share smaller" tap in a finished-download notification that opened the app:
+  /// `{path, title}`, taken once; null if there is none.
+  Future<Map<String, String?>?> takeSmallCopyRequest();
+
+  /// Called when such a tap reaches the app while it is open.
+  set onSmallCopyRequested(void Function()? callback);
   Future<void> shareFile(String path, String mimeType);
 
   /// Several files in one share sheet (ACTION_SEND_MULTIPLE).
@@ -180,6 +195,16 @@ class ChannelDownloader implements Downloader {
       .map((e) => DownloadEvent.fromMap(e as Map));
 
   void Function()? _onShareChanged;
+  void Function()? _onSmallCopyRequested;
+
+  void _listenToNative() {
+    _method.setMethodCallHandler(_onShareChanged == null && _onSmallCopyRequested == null
+        ? null
+        : (call) async {
+            if (call.method == 'shareChanged') _onShareChanged?.call();
+            if (call.method == 'smallCopyRequested') _onSmallCopyRequested?.call();
+          });
+  }
 
   @override
   Future<ShareTask?> getShareTask() async =>
@@ -188,11 +213,24 @@ class ChannelDownloader implements Downloader {
   @override
   set onShareChanged(void Function()? callback) {
     _onShareChanged = callback;
-    _method.setMethodCallHandler(callback == null
-        ? null
-        : (call) async {
-            if (call.method == 'shareChanged') _onShareChanged?.call();
-          });
+    _listenToNative();
+  }
+
+  @override
+  set onSmallCopyRequested(void Function()? callback) {
+    _onSmallCopyRequested = callback;
+    _listenToNative();
+  }
+
+  @override
+  Future<String> startSmallCopy(String path, {String? title}) async =>
+      (await _method.invokeMethod<String>('startSmallCopy', {'path': path, 'title': title}))!;
+
+  @override
+  Future<Map<String, String?>?> takeSmallCopyRequest() async {
+    final m = await _method.invokeMapMethod<String, dynamic>('takeSmallCopyRequest');
+    if (m == null || m['path'] is! String) return null;
+    return {'path': m['path'] as String, 'title': m['title'] as String?};
   }
 
   @override
