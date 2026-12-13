@@ -110,6 +110,10 @@ object Storage {
     fun ytdlpCacheDir(context: Context): File =
         File(context.cacheDir, "yt-dlp").apply { mkdirs() }
 
+    /** `getInfo`'s yt-dlp JSON, reused by the download that follows ([InfoCache]). */
+    fun infoCacheDir(context: Context): File =
+        File(context.cacheDir, "info").apply { mkdirs() }
+
     fun metaDir(context: Context): File =
         File(context.cacheDir, "task-meta").apply { mkdirs() }
 
@@ -129,5 +133,6 @@ object Storage {
         metaDir(context).listFiles()?.forEach { entry ->
             if (!DownloadService.isActive(entry.name)) entry.deleteRecursively()
         }
+        InfoCache.cleanup(infoCacheDir(context))
     }
 }

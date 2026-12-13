@@ -121,6 +121,17 @@ object Formats {
         return select + listOf("--download-sections", Sections.spec(window))
     }
 
+    /**
+     * Only the format choice (`-f`, `-S`) of [sectionArgs]: what [HlsSection] asks
+     * yt-dlp to pick from the cached info (`--load-info-json … --simulate --print`), so
+     * its formats follow exactly the rules of the yt-dlp section download.
+     */
+    fun sectionSelection(format: String, quality: String, window: ClipRange): List<String> {
+        val all = sectionArgs(format, quality, window)
+        return all.indices.filter { all[it] == "-f" || all[it] == "-S" }
+            .flatMap { listOf(all[it], all[it + 1]) }
+    }
+
     fun mimeFor(file: File): String = when (file.extension.lowercase()) {
         "mp4", "m4v" -> "video/mp4"
         "webm" -> "video/webm"

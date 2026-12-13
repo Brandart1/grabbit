@@ -93,6 +93,12 @@ object HlsSection {
         return Plan(video.firstOrNull(), audio.single(), title, info.optString("id").ifEmpty { "video" })
     }
 
+    /** Whether the info [json] has any HLS format at all (else yt-dlp needn't be asked). */
+    fun hasHls(json: String): Boolean = runCatching {
+        val formats = JSONObject(json).optJSONArray("formats") ?: return false
+        (0 until formats.length()).any { formats.optJSONObject(it)?.optString("protocol")?.startsWith("m3u8") == true }
+    }.getOrDefault(false)
+
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)

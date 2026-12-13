@@ -66,9 +66,14 @@ class DownloadService : Service() {
         @Volatile var progress = -1.0
         @Volatile var eta = -1
         @Volatile var title: String? = null
-        /** The running HTTP calls of the TikTok (Worker) path, so cancel can abort them. */
+        /** The running HTTP calls of the TikTok (Worker) and HLS paths, so cancel can abort them. */
         val calls: MutableSet<okhttp3.Call> = ConcurrentHashMap.newKeySet()
         var lastEmit = 0L
+        /** Steadies yt-dlp's ETA ([EtaSmoother]). */
+        val etaSmoother = EtaSmoother()
+        /** Which download path delivered the file, for the timing log. */
+        @Volatile var path = "none"
+
     }
 
     companion object {
@@ -255,6 +260,7 @@ class DownloadService : Service() {
     // ---- download -------------------------------------------------------------------------
 
     private fun run(task: Task) {
+        val started = Timing.now()
         val dir = File(Storage.downloadsDir(this), task.id)
         val meta = File(Storage.metaDir(this), task.id)
         val titleFile = File(meta, "title.txt")
@@ -276,6 +282,7 @@ class DownloadService : Service() {
             val viaWorker = if (WorkerClient.enabled && TikTok.isTikTok(task.url) &&
                 TikTok.handles(task.format)
             ) downloadViaWorker(task, dir) else null
+            if (viaWorker != null) task.path = "worker"
             if (task.cancelled) throw YoutubeDL.CanceledException()
             // A section from yt-dlp: only that part is downloaded when possible; its
             // range then starts near 0 in the file. TikTok files are small and complete.
@@ -285,7 +292,11 @@ class DownloadService : Service() {
             } else null
             if (section != null) cut = section.second
             var file = viaWorker ?: section?.first ?: downloadWithYtdlp(task, dir, titleFile, pathFile)
-            task.clip?.let { clip -> file = cutSection(task, file, cut ?: clip, clip) }
+            task.clip?.let { clip ->
+                val t = Timing.now()
+                file = cutSection(task, file, cut ?: clip, clip)
+                Timing.log("cut", t, "sectionMs=${clip.endMs - clip.startMs}")
+            }
             val mime = Formats.mimeFor(file)
 
             task.state = "processing"
@@ -355,6 +366,7 @@ class DownloadService : Service() {
                 }
             }
         } finally {
+            Timing.log("task", started, "state=${task.state} path=${task.path} format=${task.format} quality=${task.quality} section=${task.clip != null}")
             finishTask(task)
             meta.deleteRecursively()
             if (!keepDir) dir.deleteRecursively()
@@ -370,21 +382,35 @@ class DownloadService : Service() {
         if (task.cancelled) throw YoutubeDL.CanceledException()
         var mkvFallback = false
         var triedUpdate = false
+        // getInfo's JSON, so yt-dlp doesn't extract the video a second time.
+        var info = cachedInfo(task)
         while (true) {
+            val t = Timing.now()
             try {
-                download(task, dir, titleFile, pathFile, mkvFallback)
+                download(task, dir, titleFile, pathFile, mkvFallback, info = info)
+                Timing.log("ytdlp-download", t, "cachedInfo=${info != null}")
+                task.path = if (info != null) "full-cached" else "full"
                 break
             } catch (e: Throwable) {
                 if (task.cancelled || e is YoutubeDL.CanceledException ||
                     e is InterruptedException
                 ) throw e
                 val raw = e.message ?: ""
+                Timing.log("ytdlp-download-failed", t, "cachedInfo=${info != null} code=${Errors.code(raw)}")
                 val retry = when {
                     // "Max" asked for an MP4 that ffmpeg could not write: keep the
                     // quality and settle for mkv (the streams are already on disk).
                     !mkvFallback && Formats.canFallBackToMkv(task.format, task.quality) &&
                         Errors.isPostprocessing(raw) -> {
                         mkvFallback = true
+                        true
+                    }
+                    // The cached info may be stale (expired or refused stream URLs):
+                    // extract the link again, like before the cache existed.
+                    info != null -> {
+                        Log.w(TAG, "download with the cached info failed, extracting again")
+                        InfoCache.invalidate(Storage.infoCacheDir(this), task.url)
+                        info = null
                         true
                     }
                     // Sites change; an outdated yt-dlp is the usual reason for these
@@ -425,8 +451,14 @@ class DownloadService : Service() {
         Ytdl.ensureInit(this)
         if (task.cancelled) throw YoutubeDL.CanceledException()
         val window = Sections.window(range)
+        // Own parallel HLS download first; any failure there comes back as null.
+        downloadSectionHls(task, dir, range, window)?.let { return it }
+        val t = Timing.now()
         try {
-            download(task, dir, titleFile, pathFile, mkvFallback = false, window = window)
+            val info = cachedInfo(task)
+            download(task, dir, titleFile, pathFile, mkvFallback = false, window = window, info = info)
+            Timing.log("ytdlp-section", t, "cachedInfo=${info != null}")
+            task.path = "ytdlp-section"
             if (task.cancelled) throw YoutubeDL.CanceledException()
             readTitle(task, titleFile)
             val file = resolveOutput(dir, pathFile)
@@ -442,8 +474,138 @@ class DownloadService : Service() {
                 throw e
             }
             Log.w(TAG, "section download failed, downloading the whole video", e)
+            Timing.log("ytdlp-section-failed", t, "code=${errorCode(raw)}")
             dir.listFiles()?.forEach { it.deleteRecursively() }
             pathFile.delete()
+            task.state = "fetching"
+            task.progress = -1.0
+            task.eta = -1
+            emit(task, force = true)
+            updateNotification(force = true)
+            return null
+        }
+    }
+
+    /**
+     * The info JSON from `getInfo` for this link if it is fresh (waits while that
+     * `getInfo` is still running), else null.
+     */
+    private fun cachedInfo(task: Task): File? {
+        val t = Timing.now()
+        InfoCache.await(task.url, { task.cancelled })
+        val file = InfoCache.fresh(Storage.infoCacheDir(this), task.url)
+        Timing.log("info-cache", t, if (file != null) "hit" else "miss")
+        return file
+    }
+
+    /** `yt-dlp -J` for a section when there is no cached info; stored like getInfo's. Null on failure. */
+    private fun fetchInfo(task: Task): File? {
+        val t = Timing.now()
+        if (!YtdlpUpdate.downloadStarting { task.cancelled }) throw YoutubeDL.CanceledException()
+        val json = try {
+            val request = YoutubeDLRequest(task.url).apply {
+                addCommands(listOf(
+                    "--no-playlist", "-J", "--no-warnings", "--socket-timeout", "30",
+                    "--cache-dir", Storage.ytdlpCacheDir(this@DownloadService).absolutePath,
+                ))
+            }
+            YoutubeDL.getInstance().execute(request, task.id).out
+        } catch (e: YoutubeDL.CanceledException) {
+            throw e
+        } catch (e: Throwable) {
+            if (task.cancelled) throw YoutubeDL.CanceledException()
+            Timing.log("info-failed", t)
+            return null
+        } finally {
+            YtdlpUpdate.downloadFinished()
+        }
+        Timing.log("info", t, "bytes=${json.length}")
+        val dir = Storage.infoCacheDir(this)
+        InfoCache.store(dir, task.url, json)
+        return InfoCache.fresh(dir, task.url)
+    }
+
+    /**
+     * yt-dlp's choice for a section ([Formats.sectionSelection]) from the cached
+     * [info], without downloading: e.g. "270+234-20".
+     */
+    private fun selectFormats(task: Task, info: File, window: ClipRange): String {
+        if (!YtdlpUpdate.downloadStarting { task.cancelled }) throw YoutubeDL.CanceledException()
+        try {
+            val request = YoutubeDLRequest(task.url).apply {
+                addCommands(listOf(
+                    "--load-info-json", info.absolutePath,
+                    "--simulate", "--no-warnings", "--no-playlist",
+                    "--print", "%(format_id)s",
+                ) + Formats.sectionSelection(task.format, task.quality, window))
+            }
+            val out = YoutubeDL.getInstance().execute(request, task.id).out
+            return out.lines().map { it.trim() }.lastOrNull { it.isNotEmpty() }
+                ?: throw Hls.Unsupported("yt-dlp chose no format")
+        } finally {
+            YtdlpUpdate.downloadFinished()
+        }
+    }
+
+    /**
+     * A section through [HlsSection]: yt-dlp only picks the formats from the cached
+     * info, the segments of the window come in parallel and are muxed into one MP4
+     * (M4A) whose time 0 is known exactly. Returns the file and the section's range in
+     * it, or null after cleaning up on any failure (the caller then uses yt-dlp's
+     * section download). Throws only when the task was cancelled.
+     */
+    private fun downloadSectionHls(task: Task, dir: File, range: ClipRange, window: ClipRange): Pair<File, ClipRange>? {
+        if (task.format !in setOf("mp4", "webm", "m4a")) return null
+        val started = Timing.now()
+        try {
+            val info = cachedInfo(task) ?: fetchInfo(task) ?: return null
+            if (task.cancelled) throw YoutubeDL.CanceledException()
+            val json = info.readText()
+            if (!HlsSection.hasHls(json)) throw Hls.Unsupported("no HLS formats")
+            var t = Timing.now()
+            val ids = selectFormats(task, info, window)
+            Timing.log("select", t, "formats=${ids.replace(Regex("[^\\w+.-]"), "")}")
+            val plan = HlsSection.plan(json, ids, audioOnly = task.format == "m4a")
+            if (task.title == null) task.title = plan.title
+            task.state = "running"
+            task.progress = 0.0
+            task.eta = -1
+            emit(task, force = true)
+            updateNotification(force = true)
+            val percent = MonotonicPercent()
+            val eta = EtaEstimator()
+            t = Timing.now()
+            val out = HlsSection.download(
+                plan, range, window, dir, task.calls, { task.cancelled },
+                onPhase = { setProcessing(task) },
+            ) { done, total ->
+                synchronized(task) {
+                    if (task.state != "running") return@synchronized
+                    task.progress = percent.update(done, total)
+                    task.eta = eta.update(SystemClock.elapsedRealtime(), done, total)
+                    emit(task)
+                    updateNotification()
+                }
+            }
+            Timing.log("hls-section", started, "segments=${out.segments} bytes=${out.bytes}")
+            task.path = "hls"
+            return out.file to out.cut
+        } catch (e: Throwable) {
+            if (task.cancelled || e is YoutubeDL.CanceledException || e is InterruptedException) {
+                throw YoutubeDL.CanceledException()
+            }
+            // Only our own messages: others (OkHttp, files) may hold a link or a title.
+            val reason = when (e) {
+                is Hls.Unsupported, is HlsSection.HttpError -> "${e.javaClass.simpleName}: ${e.message}"
+                else -> e.javaClass.simpleName
+            }
+            Log.w(TAG, "own HLS section download failed ($reason), using yt-dlp")
+            Timing.log("hls-section-failed", started, "reason=$reason")
+            if (e is HlsSection.HttpError && e.code in 401..410) {
+                InfoCache.invalidate(Storage.infoCacheDir(this), task.url)
+            }
+            dir.listFiles()?.forEach { it.deleteRecursively() }
+            task.calls.clear()
             task.state = "fetching"
             task.progress = -1.0
             task.eta = -1
@@ -578,9 +740,11 @@ class DownloadService : Service() {
      */
     private fun download(
         task: Task, dir: File, titleFile: File, pathFile: File, mkvFallback: Boolean,
-        window: ClipRange? = null,
+        window: ClipRange? = null, info: File? = null,
     ) {
         val request = YoutubeDLRequest(task.url)
+        // yt-dlp then skips the extraction (the link it also gets is ignored).
+        if (info != null) request.addCommands(listOf("--load-info-json", info.absolutePath))
         request.addCommands(
             listOf(
                 "--no-playlist",
@@ -643,8 +807,13 @@ class DownloadService : Service() {
             trimmed.startsWith("[download]") -> task.state = "running"
         }
         if (task.state == "running") {
-            task.progress = if (progress in 0f..100f) progress.toDouble() else -1.0
-            task.eta = if (eta >= 0) eta.toInt() else -1
+            val p = if (progress in 0f..100f) progress.toDouble() else -1.0
+            // A new stream (yt-dlp counts 0→100 per stream) or a new phase: start over.
+            if (previous != "running" || p >= 0 && task.progress >= 0 && p + 5 < task.progress) {
+                task.etaSmoother.reset()
+            }
+            task.progress = p
+            task.eta = task.etaSmoother.update(SystemClock.elapsedRealtime(), if (eta >= 0) eta.toInt() else -1)
         } else {
             task.eta = -1
         }

@@ -38,6 +38,13 @@ class HlsSectionTest {
     }
 
     @Test
+    fun hasHls() {
+        assertTrue(HlsSection.hasHls(info))
+        assertTrue(!HlsSection.hasHls("""{"formats":[{"protocol":"https"}]}"""))
+        assertTrue(!HlsSection.hasHls("{"))
+    }
+
+    @Test
     fun plansAudioOnly() {
         val p = HlsSection.plan(info, "234-20", audioOnly = true)
         assertNull(p.video)
@@ -96,5 +103,22 @@ class HlsSectionTest {
         }
         println("LIVE workers=${System.getenv("GRABBIT_HLS_WORKERS")} ${(System.nanoTime() - t0) / 1_000_000} ms bytes=${out.bytes} segments=${out.segments} cut=${out.cut} result=${out.result} file=${out.file.name} size=${out.file.length()}")
         assertTrue(out.file.isFile)
+    }
+}
+
+class SectionSelectionTest {
+    @Test
+    fun selectionIsTheFormatPartOfTheSectionArgs() {
+        val w = ClipRange(297_000, 2_043_000)
+        for (format in listOf("mp4", "webm", "m4a", "mp3")) for (quality in listOf("best", "max", "1080", "720", "smallest")) {
+            val sel = Formats.sectionSelection(format, quality, w)
+            val all = Formats.sectionArgs(format, quality, w)
+            assertEquals(all[all.indexOf("-f") + 1], sel[sel.indexOf("-f") + 1])
+            assertTrue(sel.size % 2 == 0)
+            assertTrue(sel.filterIndexed { i, _ -> i % 2 == 0 }.all { it == "-f" || it == "-S" })
+            assertTrue("--download-sections" !in sel)
+        }
+        // HLS first for best video.
+        assertTrue(Formats.sectionSelection("mp4", "best", w)[1].startsWith("bv*[protocol^=m3u8]"))
     }
 }

@@ -228,7 +228,10 @@ abstract class GrabbitActivity : FlutterActivity() {
         val processId = "info-" + java.util.UUID.randomUUID()
         infoProcess?.let { old -> Ytdl.io.execute { runCatching { YoutubeDL.getInstance().destroyProcessById(old) } } }
         infoProcess = processId
+        // A Grab of the same link waits for this instead of extracting it again.
+        val pending = InfoCache.begin(url)
         Ytdl.io.execute {
+            val started = Timing.now()
             try {
                 Ytdl.ensureInit(this)
                 if (!YtdlpUpdate.downloadStarting { infoProcess != processId }) {
@@ -249,6 +252,9 @@ abstract class GrabbitActivity : FlutterActivity() {
                     YtdlpUpdate.downloadFinished()
                 }
                 val info = InfoJson.parse(json)
+                Timing.log("info", started, "bytes=${json.length}")
+                // Kept for the download that usually follows (see InfoCache).
+                runCatching { InfoCache.store(Storage.infoCacheDir(this), url, json) }
                 main.post { result.success(info) }
             } catch (e: YoutubeDL.CanceledException) {
                 main.post { result.error("cancelled", "A newer link was asked for", null) }
@@ -257,6 +263,7 @@ abstract class GrabbitActivity : FlutterActivity() {
                 val code = if (infoProcess != processId) "cancelled" else Errors.code(raw)
                 main.post { result.error(code, Errors.details(raw), null) }
             } finally {
+                InfoCache.end(url, pending)
                 if (infoProcess == processId) infoProcess = null
             }
         }
