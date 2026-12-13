@@ -19,6 +19,8 @@ class HlsSectionTest {
         fmt("140", "https", "none", "mp4a.40.2"),
         fmt("270", "m3u8_native", "avc1.640028", tbr = 6560.4),
         fmt("614", "m3u8_native", "vp09.00.40.08"),
+        fmt("628", "m3u8_native", "vp09.00.51.08", tbr = 28033.7),
+        fmt("616", "m3u8_native", "theora"),
         fmt("137", "https", "avc1.640028"),
         fmt("96", "m3u8_native", "avc1.640028", "mp4a.40.2"),
     ).joinToString(",") + "]}"
@@ -35,6 +37,13 @@ class HlsSectionTest {
         assertEquals("270+234-20", p.formatIds)
         // Order of yt-dlp's ids doesn't matter.
         assertEquals("270", HlsSection.plan(info, "234-20+270", false).video!!.formatId)
+    }
+
+    @Test
+    fun plansVp9HlsForMax() {
+        // fMP4 variants (VP9 1080p–2160p) are copied too.
+        assertEquals("628", HlsSection.plan(info, "628+234-20", false).video!!.formatId)
+        assertEquals("614", HlsSection.plan(info, "614+234-20", false).video!!.formatId)
     }
 
     @Test
@@ -56,7 +65,7 @@ class HlsSectionTest {
         for ((ids, audioOnly) in listOf(
             "137+140" to false, // DASH
             "270+140" to false, // DASH audio
-            "614+234-20" to false, // VP9 HLS is fMP4
+            "616+234-20" to false, // a codec MP4 can't hold here
             "96" to false, // video and sound in one TS
             "270" to false, // no audio
             "999+234-20" to false, // unknown id
@@ -101,7 +110,7 @@ class HlsSectionTest {
                 }
             }
         }
-        println("LIVE workers=${System.getenv("GRABBIT_HLS_WORKERS")} ${(System.nanoTime() - t0) / 1_000_000} ms bytes=${out.bytes} segments=${out.segments} cut=${out.cut} result=${out.result} file=${out.file.name} size=${out.file.length()}")
+        println("LIVE workers=${System.getenv("GRABBIT_HLS_WORKERS")} ${(System.nanoTime() - t0) / 1_000_000} ms bytes=${out.bytes} segments=${out.segments} codec=${out.result.videoCodec} frames=${out.result.videoFrames}/${out.result.audioFrames} file=${out.file.name} size=${out.file.length()}")
         assertTrue(out.file.isFile)
     }
 }

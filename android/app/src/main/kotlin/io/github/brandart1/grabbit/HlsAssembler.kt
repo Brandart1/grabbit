@@ -6,79 +6,221 @@ import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.container.NalUnitUtil
-import androidx.media3.muxer.BufferInfo
+import androidx.media3.extractor.mp4.FragmentedMp4Extractor
+import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.muxer.Mp4Muxer
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.ByteBuffer
 
 /**
- * Puts downloaded HLS segments (MPEG-TS with H.264, packed ADTS audio; see [Hls])
- * into one MP4 without re-encoding, with media3's [Mp4Muxer] (pure Java, the muxer
- * the Transformer itself uses). Timestamps are rebased as in [HlsTiming]: file time 0
- * is the first video keyframe, so [Result.windowStartUs] says exactly where the
- * user's section lies in the file. Audio-only (M4A): file time 0 is the first audio
- * frame.
+ * Turns downloaded HLS segments straight into the finished section, without
+ * re-encoding and without an intermediate file: video from MPEG-TS (H.264, see [Hls])
+ * or fragmented MP4 (init segment + fragments: VP9, AV1, H.264, H.265) and packed ADTS
+ * audio are fed, with their times in the video's timeline, into a [SectionWriter],
+ * which keeps the section (from the keyframe before its start, MP4 edit list for the
+ * exact start) and writes it with media3's [Mp4Muxer].
+ *
+ * Time base: TS video as in [HlsTiming] (a frame's video time = its PTS minus the first
+ * keyframe's reorder delay); fMP4 video = its decode time (`tfdt`) and composition
+ * offsets as media3 reads them, which for YouTube equals the playlist (EXTINF) time
+ * and the audio's ID3 time (checked on the homelab against the TS variant of the same
+ * video); audio = the ID3 timestamp + 1024 samples per frame.
  */
 @OptIn(UnstableApi::class)
 object HlsAssembler {
     class AssembleException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
-    /**
-     * [windowStartUs] = video time of file time 0; [videoStartUs]/[videoEndUs] and
-     * [audioStartUs]/[audioEndUs] = the video times each track covers (null if absent).
-     */
-    data class Result(
-        val windowStartUs: Long,
-        val videoStartUs: Long?,
-        val videoEndUs: Long?,
-        val audioStartUs: Long?,
-        val audioEndUs: Long?,
-        val videoFrames: Int,
-        val audioFrames: Int,
-    ) {
-        /** Whether both tracks cover [startUs, endUs) (video time). */
-        fun covers(startUs: Long, endUs: Long, slackUs: Long = 0): Boolean {
-            val v = videoStartUs == null || (videoStartUs <= startUs && videoEndUs!! + slackUs >= endUs)
-            val a = audioStartUs == null || (audioStartUs <= startUs && audioEndUs!! + slackUs >= endUs)
-            return v && a && (videoStartUs != null || audioStartUs != null)
-        }
+    /** The video segments: MPEG-TS files, or an fMP4 init segment and its fragments. */
+    sealed class Video {
+        class Ts(val files: List<File>) : Video()
+        class Fmp4(val init: File, val fragments: List<File>) : Video()
+    }
+
+    class Result(val report: SectionWriter.Report, val videoCodec: String?) {
+        val videoFrames get() = report.tracks.filter { it.video }.sumOf { it.samples }
+        val audioFrames get() = report.tracks.filter { !it.video }.sumOf { it.samples }
     }
 
     /** Most frames a GOP may span backwards: B-frames before a later keyframe's PTS. */
     private const val MAX_GAP_US = 1_000_000L
 
     /**
-     * Blocking. [video] / [audio]: the segment files in order (either may be empty,
-     * not both). Throws [AssembleException] (output deleted) on anything unexpected,
-     * InterruptedException when [cancelled].
+     * Blocking. Writes the section [range] (video time) of [video] (null = audio only,
+     * an M4A) and [audio] (may be empty for video only) to [output]. [onProgress] gets
+     * 0..100. Throws [AssembleException] or [SectionWriter.Unsupported] (output deleted)
+     * on anything unexpected, InterruptedException when [cancelled]. Whether the result
+     * covers the section is for the caller to check ([Result.report]).
      */
-    fun assemble(video: List<File>, audio: List<File>, output: File, cancelled: () -> Boolean): Result {
-        require(video.isNotEmpty() || audio.isNotEmpty())
+    fun assembleSection(
+        video: Video?,
+        audio: List<File>,
+        output: File,
+        range: ClipRange,
+        cancelled: () -> Boolean,
+        onProgress: (Int) -> Unit = {},
+    ): Result {
+        require(video != null || audio.isNotEmpty())
         output.delete()
+        val writer = SectionWriter(output, range.startMs * 1000, range.endMs * 1000)
         try {
-            return FileOutputStream(output).use { out ->
-                val muxer = Mp4Muxer.Builder(out).build()
-                var closed = false
-                try {
-                    val r = write(muxer, video, audio, cancelled)
-                    muxer.close()
-                    closed = true
-                    r
-                } finally {
-                    if (!closed) runCatching { muxer.close() }
-                }
-            }.also {
-                if (!output.isFile || output.length() == 0L) throw AssembleException("empty output")
+            val progress = Progress(writer, onProgress)
+            val audioCursor = AudioCursor(audio)
+            if (audio.isNotEmpty() && audioCursor.peekUs() == null) throw AssembleException("no audio frames")
+            var audioTrack = -1
+            fun addAudioTrack() {
+                val c = audioCursor.config ?: return
+                audioTrack = writer.addTrack(
+                    Format.Builder()
+                        .setSampleMimeType(MimeTypes.AUDIO_AAC)
+                        .setCodecs("mp4a.40.${c.objectType}")
+                        .setSampleRate(c.sampleRate)
+                        .setChannelCount(c.channels)
+                        .setInitializationData(listOf(c.audioSpecificConfig()))
+                        .build()
+                )
             }
+            /** Writes the audio frames up to video time [us]. */
+            fun audioUpTo(us: Long) {
+                if (audioTrack < 0) return
+                while (!writer.trackDone(audioTrack)) {
+                    if (cancelled()) throw InterruptedException("cancelled")
+                    val t = audioCursor.peekUs() ?: return
+                    if (t > us) return
+                    writer.sample(audioTrack, t, C.BUFFER_FLAG_KEY_FRAME, audioCursor.take())
+                    if (video == null) progress.at(t)
+                }
+            }
+
+            var codec: String? = null
+            when (video) {
+                null -> addAudioTrack()
+                is Video.Ts -> codec = writeTs(video.files, writer, cancelled, progress, ::addAudioTrack, ::audioUpTo)
+                is Video.Fmp4 -> codec = writeFmp4(video, writer, cancelled, progress, ::addAudioTrack, ::audioUpTo)
+            }
+            audioUpTo(Long.MAX_VALUE)
+            val report = writer.finish()
+            onProgress(100)
+            return Result(report, codec)
         } catch (e: Throwable) {
-            output.delete()
+            writer.abort()
             throw when (e) {
-                is InterruptedException, is AssembleException -> e
+                is InterruptedException, is AssembleException, is SectionWriter.Unsupported -> e
+                is Hls.Unsupported -> AssembleException(e.message ?: "unsupported", e)
                 else -> AssembleException("${e.javaClass.simpleName}: ${e.message}", e)
             }
         }
+    }
+
+    private class Progress(val writer: SectionWriter, val onProgress: (Int) -> Unit) {
+        private var last = -1
+        fun at(us: Long) {
+            val pct = ((us - writer.startUs) * 100 / (writer.endUs - writer.startUs)).toInt().coerceIn(0, 99)
+            if (pct > last) {
+                last = pct
+                onProgress(pct)
+            }
+        }
+    }
+
+    /** MPEG-TS video (H.264). Returns the codec. */
+    private fun writeTs(
+        files: List<File>,
+        writer: SectionWriter,
+        cancelled: () -> Boolean,
+        progress: Progress,
+        addAudioTrack: () -> Unit,
+        audioUpTo: (Long) -> Unit,
+    ): String {
+        var videoTrack = -1
+        var firstKeyPts = -1L
+        var windowStartUs = 0L
+        var lastDts = Long.MIN_VALUE
+        var sps: ByteArray? = null
+        for (file in files) {
+            if (cancelled()) throw InterruptedException("cancelled")
+            if (videoTrack >= 0 && writer.trackDone(videoTrack)) break
+            val bytes = file.readBytes()
+            TsDemuxer.demux(bytes) { unit ->
+                if (videoTrack >= 0 && writer.trackDone(videoTrack)) return@demux
+                if (firstKeyPts < 0) {
+                    if (!unit.keyframe) return@demux // a segment should start with one; skip until it does
+                    firstKeyPts = unit.pts
+                    windowStartUs = HlsTiming.windowStartUs(unit.dts)
+                    sps = H264.nal(unit.data, 7)
+                    val s = sps ?: throw AssembleException("no SPS before the first keyframe")
+                    val p = H264.nal(unit.data, 8) ?: throw AssembleException("no PPS before the first keyframe")
+                    val info = NalUnitUtil.parseSpsNalUnit(s, 4, s.size)
+                    videoTrack = writer.addTrack(
+                        Format.Builder()
+                            .setSampleMimeType(MimeTypes.VIDEO_H264)
+                            .setWidth(info.width)
+                            .setHeight(info.height)
+                            .setInitializationData(listOf(s, p))
+                            .build()
+                    )
+                    addAudioTrack()
+                }
+                if (unit.dts <= lastDts) throw AssembleException("video DTS not increasing")
+                if (lastDts != Long.MIN_VALUE && Hls.ticksToUs(unit.dts - lastDts) > MAX_GAP_US) {
+                    throw AssembleException("gap in the video")
+                }
+                lastDts = unit.dts
+                // Leading frames that show before the first keyframe (open GOP) would need
+                // the GOP before it; YouTube's segments start closed.
+                if (unit.pts < firstKeyPts) throw AssembleException("frame before the first keyframe")
+                if (unit.keyframe) {
+                    val s = H264.nal(unit.data, 7)
+                    if (s != null && !s.contentEquals(sps)) throw AssembleException("SPS changes")
+                }
+                val timeUs = windowStartUs + HlsTiming.videoUs(unit.pts, firstKeyPts)
+                audioUpTo(windowStartUs + HlsTiming.videoUs(unit.dts, firstKeyPts))
+                writer.sample(videoTrack, timeUs, if (unit.keyframe) C.BUFFER_FLAG_KEY_FRAME else 0, unit.data)
+                progress.at(timeUs)
+            }
+        }
+        if (videoTrack < 0) throw AssembleException("no video keyframe")
+        return MimeTypes.VIDEO_H264
+    }
+
+    /** Fragmented MP4 video, read with media3's FragmentedMp4Extractor. Returns the codec. */
+    private fun writeFmp4(
+        video: Video.Fmp4,
+        writer: SectionWriter,
+        cancelled: () -> Boolean,
+        progress: Progress,
+        addAudioTrack: () -> Unit,
+        audioUpTo: (Long) -> Unit,
+    ): String {
+        var videoTrack = -1
+        var codec: String? = null
+        var lastUs = Long.MIN_VALUE
+        FilesInput(listOf(video.init) + video.fragments).use { files ->
+            CopyCutter.read(
+                files, FragmentedMp4Extractor(SubtitleParser.Factory.UNSUPPORTED), seekToUs = 0, cancelled,
+                object : CopyCutter.Handler {
+                    override fun tracks(formats: List<Format?>): IntArray {
+                        val i = formats.indexOfFirst { MimeTypes.isVideo(it?.sampleMimeType) }
+                        if (i < 0) throw AssembleException("no video track in the init segment")
+                        codec = formats[i]!!.sampleMimeType
+                        videoTrack = writer.addTrack(formats[i]!!)
+                        addAudioTrack()
+                        return IntArray(formats.size) { if (it == i) videoTrack else -1 }
+                    }
+
+                    override fun sample(track: Int, timeUs: Long, flags: Int, data: ByteArray) {
+                        if (flags and C.BUFFER_FLAG_ENCRYPTED != 0) throw AssembleException("encrypted")
+                        if (lastUs != Long.MIN_VALUE && timeUs - lastUs > MAX_GAP_US) throw AssembleException("gap in the video")
+                        lastUs = maxOf(lastUs, timeUs)
+                        audioUpTo(timeUs)
+                        writer.sample(track, timeUs, flags, data)
+                        progress.at(timeUs)
+                    }
+
+                    override fun done() = videoTrack >= 0 && writer.trackDone(videoTrack)
+                })
+        }
+        if (videoTrack < 0) throw AssembleException("no video")
+        return codec ?: "unknown"
     }
 
     /** Reads the audio segments one at a time, as frames with their video time. */
@@ -88,8 +230,6 @@ object HlsAssembler {
         private var bytes = ByteArray(0)
         private var segment: Adts.Segment? = null
         private var frame = 0
-        var frames = 0
-            private set
 
         /** Video time (µs) of the next frame, or null at the end. */
         fun peekUs(): Long? {
@@ -110,144 +250,9 @@ object HlsAssembler {
             }
         }
 
-        fun take(): ByteBuffer {
+        fun take(): ByteArray {
             val f = segment!!.frames[frame++]
-            frames++
-            return ByteBuffer.wrap(bytes.copyOfRange(f.payload, f.end))
+            return bytes.copyOfRange(f.payload, f.end)
         }
-
-        fun skip() {
-            frame++
-        }
-
-        fun frameUs(): Long = config?.let { 1024L * 1_000_000 / it.sampleRate } ?: 0
-    }
-
-    private fun write(muxer: Mp4Muxer, video: List<File>, audio: List<File>, cancelled: () -> Boolean): Result {
-        val audioCursor = AudioCursor(audio)
-        val firstAudioUs = if (audio.isNotEmpty()) audioCursor.peekUs() ?: throw AssembleException("no audio frames") else null
-        val audioConfig = audioCursor.config
-
-        var videoTrack = -1
-        var audioTrack = -1
-        fun addAudioTrack() {
-            val c = audioConfig ?: return
-            audioTrack = muxer.addTrack(
-                Format.Builder()
-                    .setSampleMimeType(MimeTypes.AUDIO_AAC)
-                    .setCodecs("mp4a.40.${c.objectType}")
-                    .setSampleRate(c.sampleRate)
-                    .setChannelCount(c.channels)
-                    .setInitializationData(listOf(c.audioSpecificConfig()))
-                    .build()
-            )
-        }
-
-        if (video.isEmpty()) {
-            // Audio only: file time 0 = the first audio frame.
-            val start = firstAudioUs!!
-            addAudioTrack()
-            var last = start
-            while (true) {
-                if (cancelled()) throw InterruptedException("cancelled")
-                val t = audioCursor.peekUs() ?: break
-                if (t < last) throw AssembleException("audio goes back in time")
-                last = t
-                val data = audioCursor.take()
-                muxer.writeSampleData(audioTrack, data, BufferInfo(t - start, data.remaining(), C.BUFFER_FLAG_KEY_FRAME))
-            }
-            return Result(start, null, null, start, last + audioCursor.frameUs(), 0, audioCursor.frames)
-        }
-
-        var firstKeyPts = -1L
-        var firstKeyDts = -1L
-        var windowStartUs = 0L
-        var lastDts = Long.MIN_VALUE
-        var maxPtsUs = Long.MIN_VALUE
-        var frameUs = 40_000L
-        var videoFrames = 0
-        var sps: ByteArray? = null
-        var pps: ByteArray? = null
-        var audioStartUs: Long? = null
-        var audioEndUs: Long? = null
-
-        fun writeAudioUpTo(fileUs: Long) {
-            if (audioTrack < 0) return
-            while (true) {
-                val t = audioCursor.peekUs() ?: return
-                val ft = t - windowStartUs
-                if (ft > fileUs) return
-                if (ft < 0) {
-                    audioCursor.skip()
-                    continue
-                }
-                if (audioStartUs == null) audioStartUs = t
-                val data = audioCursor.take()
-                muxer.writeSampleData(audioTrack, data, BufferInfo(ft, data.remaining(), C.BUFFER_FLAG_KEY_FRAME))
-                audioEndUs = t + audioCursor.frameUs()
-            }
-        }
-
-        for (file in video) {
-            if (cancelled()) throw InterruptedException("cancelled")
-            val bytes = file.readBytes()
-            TsDemuxer.demux(bytes) { unit ->
-                if (firstKeyPts < 0) {
-                    if (!unit.keyframe) return@demux // a segment should start with one; skip until it does
-                    firstKeyPts = unit.pts
-                    firstKeyDts = unit.dts
-                    windowStartUs = HlsTiming.windowStartUs(unit.dts)
-                    sps = H264.nal(unit.data, 7)
-                    pps = H264.nal(unit.data, 8)
-                    val s = sps ?: throw AssembleException("no SPS before the first keyframe")
-                    val p = pps ?: throw AssembleException("no PPS before the first keyframe")
-                    val info = NalUnitUtil.parseSpsNalUnit(s, 4, s.size)
-                    videoTrack = muxer.addTrack(
-                        Format.Builder()
-                            .setSampleMimeType(MimeTypes.VIDEO_H264)
-                            .setWidth(info.width)
-                            .setHeight(info.height)
-                            .setInitializationData(listOf(s, p))
-                            .build()
-                    )
-                    addAudioTrack()
-                }
-                if (unit.dts <= lastDts) throw AssembleException("video DTS not increasing")
-                if (lastDts != Long.MIN_VALUE) {
-                    val step = Hls.ticksToUs(unit.dts - lastDts)
-                    if (step > MAX_GAP_US) throw AssembleException("gap in the video")
-                    if (videoFrames == 1) frameUs = step
-                }
-                lastDts = unit.dts
-                // Leading frames that show before the first keyframe (open GOP) would need
-                // the GOP before it; YouTube's segments start closed.
-                if (unit.pts < firstKeyPts) throw AssembleException("frame before the first keyframe")
-                if (unit.keyframe) {
-                    val s = H264.nal(unit.data, 7)
-                    if (s != null && !s.contentEquals(sps)) throw AssembleException("SPS changes")
-                }
-                val ptsUs = HlsTiming.videoUs(unit.pts, firstKeyPts)
-                val dtsUs = HlsTiming.videoUs(unit.dts, firstKeyPts)
-                writeAudioUpTo(dtsUs)
-                muxer.writeSampleData(
-                    videoTrack, ByteBuffer.wrap(unit.data),
-                    BufferInfo(ptsUs, unit.data.size, if (unit.keyframe) C.BUFFER_FLAG_KEY_FRAME else 0),
-                )
-                videoFrames++
-                if (ptsUs > maxPtsUs) maxPtsUs = ptsUs
-            }
-        }
-        if (videoFrames == 0) throw AssembleException("no video keyframe")
-        writeAudioUpTo(Long.MAX_VALUE)
-        if (audio.isNotEmpty() && audioStartUs == null) throw AssembleException("no audio inside the video")
-        return Result(
-            windowStartUs = windowStartUs,
-            videoStartUs = windowStartUs,
-            videoEndUs = windowStartUs + maxPtsUs + frameUs,
-            audioStartUs = audioStartUs,
-            audioEndUs = audioEndUs,
-            videoFrames = videoFrames,
-            audioFrames = audioCursor.frames,
-        )
     }
 }

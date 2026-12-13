@@ -58,7 +58,9 @@ class HlsTest {
             }
         }
         rejects("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n")
-        rejects("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6,\na.m4s\n#EXT-X-ENDLIST\n")
+        rejects("#EXTM3U\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"700@0\"\n#EXTINF:6,\na.m4s\n#EXT-X-ENDLIST\n")
+        rejects("#EXTM3U\n#EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF:6,\na.m4s\n#EXT-X-MAP:URI=\"j.mp4\"\n#EXTINF:6,\nb.m4s\n#EXT-X-ENDLIST\n")
+        rejects("#EXTM3U\n#EXT-X-MAP:BYTES=1\n#EXTINF:6,\na.m4s\n#EXT-X-ENDLIST\n")
         rejects("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:6,\na.ts\n#EXT-X-ENDLIST\n")
         rejects("#EXTM3U\n#EXTINF:6,\na.ts\n") // live: no ENDLIST
         rejects("#EXTM3U\n#EXTINF:6,\n#EXT-X-BYTERANGE:100@0\na.ts\n#EXT-X-ENDLIST\n")
@@ -66,6 +68,20 @@ class HlsTest {
         rejects("<html>")
         // Not rejected: an explicit METHOD=NONE.
         Hls.parsePlaylist("#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:6,\na.ts\n#EXT-X-ENDLIST\n", "https://h/p.m3u8")
+    }
+
+    @Test
+    fun parsesAnFmp4Playlist() {
+        // YouTube's VP9 HLS (628, 2160p): an init segment, then fragments.
+        val text = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:8\n" +
+            "#EXT-X-MAP:URI=\"https://rr2.googlevideo.com/videoplayback/itag/628/govp/slices%3D0-22573596/gosq/0?is=1&file=seg.ts\"\n" +
+            "#EXTINF:6.84,\nhttps://rr2.googlevideo.com/videoplayback/itag/628/gosq/1/file/seg.ts\n" +
+            "#EXTINF:7.007,\nseg2.ts\n#EXT-X-ENDLIST\n"
+        val p = Hls.parsePlaylist(text, "https://manifest.example.com/a/index.m3u8")
+        assertEquals("https://rr2.googlevideo.com/videoplayback/itag/628/govp/slices%3D0-22573596/gosq/0?is=1&file=seg.ts", p.initUri)
+        assertEquals(listOf(0L, 6_840_000L), p.segments.map { it.startUs })
+        assertEquals("https://manifest.example.com/a/seg2.ts", p.segments[1].uri)
+        assertNull(Hls.parsePlaylist(youtubeLike, "https://h/p.m3u8").initUri)
     }
 
     @Test
@@ -211,35 +227,50 @@ class HlsTest {
     // ---- assembling ---------------------------------------------------------------------------
 
     @Test
-    fun assemblesVideoAndAudio() {
+    fun assemblesTheSectionFromVideoAndAudio() {
         val dir = Files.createTempDirectory("hls").toFile()
         try {
             val v = listOf("v0.ts", "v1.ts").map { n -> File(dir, n).apply { writeBytes(resource(n)) } }
-            // Audio starting 20 ms after the first keyframe's DTS (1.4 s): 126000 + 1800 ticks.
+            // Video time: first keyframe DTS 1.4 s, 25 fps, 100 frames, keyframes every 1 s.
+            // Audio starting 20 ms later: 126000 + 1800 ticks.
             val a = packedSegments(127_800, 100).mapIndexed { i, b -> File(dir, "a$i.aac").apply { writeBytes(b) } }
             val out = File(dir, "out.mp4")
-            val r = HlsAssembler.assemble(v, a, out) { false }
-            assertEquals(1_400_000L, r.windowStartUs)
-            assertEquals(100, r.videoFrames)
-            assertEquals(1_420_000L, r.audioStartUs)
-            assertEquals(1_400_000L + 4_000_000, r.videoEndUs)
-            assertTrue(r.covers(1_420_000, 5_400_000))
-            assertFalse(r.covers(1_400_000, 5_400_000)) // audio starts 20 ms later
-            assertFalse(r.covers(1_300_000, 2_000_000))
-            assertFalse(r.covers(1_500_000, 6_000_000))
+            var lastPct = -1
+            val r = HlsAssembler.assembleSection(HlsAssembler.Video.Ts(v), a, out, ClipRange(2_620, 4_000), { false }) {
+                assertTrue(it >= lastPct)
+                lastPct = it
+            }
+            assertEquals(100, lastPct)
+            assertTrue(r.report.covers(2_620_000, inputEnded = false))
+            assertEquals("video/avc", r.videoCodec)
 
-            // What media3 (the Clipper's Transformer) reads from it.
+            // What media3 (ExoPlayer) reads: the keyframe at 2.4 s is 220 ms before the start.
             val tracks = Mp4Probe.read(out)
             val video = tracks.single { it.mime == "video/avc" }
             val audio = tracks.single { it.mime == "audio/mp4a-latm" }
-            val vt = video.times.sorted()
-            assertEquals(100, vt.size)
-            assertEquals((0 until 100).map { it * 40_000L }, vt)
-            assertEquals(4, video.keys.count { it }) // 2 GOPs per segment
-            assertTrue(video.keys[0])
-            // 20 ms, to the muxer's 1/10000 s movie timescale.
-            assertEquals(20_000.0, audio.times.first().toDouble(), 100.0)
-            assertEquals(Adts.parse(resource("a.aac")).frames.size, audio.times.size)
+            assertEquals(-220_000L, video.times.first())
+            assertTrue(video.keys.first())
+            val shown = video.times.filter { it >= 0 }.sorted()
+            assertEquals((0 until 34).map { 20_000L + it * 40_000L }, shown) // 2.64 … 3.96 s
+            assertEquals(0.0, audio.times.first().toDouble(), 1.0)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aSectionBeforeTheSegmentsIsNotCovered() {
+        val dir = Files.createTempDirectory("hls").toFile()
+        try {
+            val v = listOf("v0.ts", "v1.ts").map { n -> File(dir, n).apply { writeBytes(resource(n)) } }
+            val a = packedSegments(127_800, 100).mapIndexed { i, b -> File(dir, "a$i.aac").apply { writeBytes(b) } }
+            val out = File(dir, "out.mp4")
+            val r = HlsAssembler.assembleSection(HlsAssembler.Video.Ts(v), a, out, ClipRange(1_300, 2_000), { false })
+            assertFalse(r.report.covers(1_300_000, inputEnded = false))
+            // Past the end of the segments: covered only if the playlist ends there.
+            val r2 = HlsAssembler.assembleSection(HlsAssembler.Video.Ts(v), a, out, ClipRange(5_000, 6_000), { false })
+            assertFalse(r2.report.covers(5_000_000, inputEnded = false))
+            assertTrue(r2.report.covers(5_000_000, inputEnded = true))
         } finally {
             dir.deleteRecursively()
         }
@@ -249,13 +280,15 @@ class HlsTest {
     fun assemblesAudioOnly() {
         val dir = Files.createTempDirectory("hls").toFile()
         try {
+            // Audio from video time 10 s.
             val a = packedSegments(900_000, 50).mapIndexed { i, b -> File(dir, "a$i.aac").apply { writeBytes(b) } }
             val out = File(dir, "out.m4a")
-            val r = HlsAssembler.assemble(emptyList(), a, out) { false }
-            assertEquals(10_000_000L, r.windowStartUs)
-            assertNull(r.videoStartUs)
+            val r = HlsAssembler.assembleSection(null, a, out, ClipRange(10_500, 11_000), { false })
+            assertEquals(0, r.videoFrames)
+            assertTrue(r.report.covers(10_500_000, inputEnded = false))
             val t = Mp4Probe.read(out).single()
-            assertEquals(0L, t.times.first())
+            assertEquals("audio/mp4a-latm", t.mime)
+            assertEquals(0.0, t.times.first().toDouble(), 1.0)
         } finally {
             dir.deleteRecursively()
         }
@@ -268,7 +301,7 @@ class HlsTest {
             val v = listOf(File(dir, "v0.ts").apply { writeBytes(resource("v0.ts")) })
             val out = File(dir, "out.mp4")
             try {
-                HlsAssembler.assemble(v, emptyList(), out) { true }
+                HlsAssembler.assembleSection(HlsAssembler.Video.Ts(v), emptyList(), out, ClipRange(1_500, 2_000), { true })
                 fail()
             } catch (e: InterruptedException) {
             }
@@ -286,7 +319,7 @@ class HlsTest {
             val v = listOf("v0.ts", "v1.ts").map { n -> File(dir, n).apply { writeBytes(resource(n)) } } +
                 File(dir, "v1b.ts").apply { writeBytes(resource("v1.ts")) }
             try {
-                HlsAssembler.assemble(v, emptyList(), File(dir, "out.mp4")) { false }
+                HlsAssembler.assembleSection(HlsAssembler.Video.Ts(v), emptyList(), File(dir, "out.mp4"), ClipRange(1_500, 6_000), { false })
                 fail()
             } catch (e: HlsAssembler.AssembleException) {
             }

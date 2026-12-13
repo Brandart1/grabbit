@@ -17,8 +17,10 @@ import java.net.URLDecoder
  * `slices=0-741,a-b`). Audio (itags 233/234) is packed ADTS AAC, each segment starting
  * with an ID3 tag whose PRIV `com.apple.streaming.transportStreamTimestamp` is the
  * 90 kHz time of its first frame. Video and audio playlists have the same segment
- * durations (3–7 s). The VP9/AV1 HLS variants are fragmented MP4 with EXT-X-MAP and
- * are not handled here.
+ * durations (3–7 s). The VP9 variants (602–628, up to 2160p; HDR 636–642) are
+ * fragmented MP4: an EXT-X-MAP init segment (`ftyp`+`moov`, timescale 1000, no edit
+ * list) and `moof`+`mdat` fragments whose `tfdt` is the playlist time, each starting
+ * with a keyframe, cut from the WebM DASH file of the same quality. AV1 is DASH only.
  */
 object Hls {
     class Unsupported(message: String) : IOException(message)
@@ -27,13 +29,14 @@ object Hls {
         val endUs get() = startUs + durationUs
     }
 
-    data class Playlist(val segments: List<Segment>, val ended: Boolean) {
+    /** [initUri]: the EXT-X-MAP init segment of a fragmented MP4 playlist, else null (MPEG-TS / packed audio). */
+    data class Playlist(val segments: List<Segment>, val ended: Boolean, val initUri: String? = null) {
         val durationUs: Long get() = segments.lastOrNull()?.endUs ?: 0
     }
 
     /**
      * A VOD media playlist. Throws [Unsupported] for what [HlsSection] can't download:
-     * master playlists, encryption, EXT-X-MAP (fMP4), byte ranges, live playlists.
+     * master playlists, encryption, byte ranges, more than one EXT-X-MAP, live playlists.
      */
     fun parsePlaylist(text: String, baseUrl: String): Playlist {
         val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
@@ -42,11 +45,18 @@ object Hls {
         var duration: Long? = null
         var start = 0L
         var ended = false
+        var init: String? = null
         for (line in lines) {
             when {
                 line.startsWith("#EXT-X-STREAM-INF") -> throw Unsupported("master playlist")
                 line.startsWith("#EXT-X-KEY") && !line.contains("METHOD=NONE") -> throw Unsupported("encrypted")
-                line.startsWith("#EXT-X-MAP") -> throw Unsupported("init segment (fMP4)")
+                line.startsWith("#EXT-X-MAP:") -> {
+                    if (init != null || segments.isNotEmpty()) throw Unsupported("init segment changes")
+                    if (line.contains("BYTERANGE=")) throw Unsupported("byte ranges")
+                    val uri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1)
+                        ?: throw Unsupported("EXT-X-MAP without URI")
+                    init = resolve(baseUrl, uri)
+                }
                 line.startsWith("#EXT-X-BYTERANGE") -> throw Unsupported("byte ranges")
                 line.startsWith("#EXT-X-DISCONTINUITY") && !line.startsWith("#EXT-X-DISCONTINUITY-SEQUENCE") ->
                     throw Unsupported("discontinuity")
@@ -67,7 +77,7 @@ object Hls {
         }
         if (!ended) throw Unsupported("live playlist")
         if (segments.isEmpty()) throw Unsupported("no segments")
-        return Playlist(segments, ended)
+        return Playlist(segments, ended, init)
     }
 
     private fun resolve(base: String, uri: String): String =

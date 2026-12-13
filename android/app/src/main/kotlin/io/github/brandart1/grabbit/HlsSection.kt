@@ -18,7 +18,9 @@ import java.util.concurrent.atomic.AtomicReference
  * Own section downloader for HLS (YouTube): yt-dlp only picks the formats (from the
  * cached info, [InfoCache]); this fetches the media playlists, takes the segments
  * that overlap the window and downloads them [WORKERS] at a time, then
- * [HlsAssembler] makes one MP4 (or M4A) and says where the section lies in it.
+ * [HlsAssembler] writes the finished section (copy cut, exact through the MP4 edit
+ * list) straight from the segments. Video may be MPEG-TS H.264 or fragmented MP4
+ * (YouTube's VP9 up to 2160p for "max"); audio is packed ADTS.
  *
  * Why: yt-dlp's `--download-sections` hands HLS to ffmpeg, which fetches the
  * segments one after another; each costs a round trip plus a redirect, which on a
@@ -46,18 +48,21 @@ object HlsSection {
     }
 
     class Outcome(
+        /** The finished section (already cut). */
         val file: File,
-        /** The section's range inside [file]. */
-        val cut: ClipRange,
         val result: HlsAssembler.Result,
         val bytes: Long,
         val segments: Int,
     )
 
+    /** Video codecs (yt-dlp's vcodec prefixes) the section can be copied with. */
+    private val copyableVideo = listOf("avc1", "h264", "vp09", "vp9", "av01", "hev1", "hvc1", "h265")
+
     /**
      * The tracks for [formatIds] (yt-dlp's choice, e.g. "270+234-20") in the info
-     * [json]. Throws [Hls.Unsupported] unless they are an HLS H.264 video + an HLS
-     * audio (or, with [audioOnly], one HLS audio).
+     * [json]. Throws [Hls.Unsupported] unless they are an HLS video (H.264, H.265, VP9
+     * or AV1; TS or fMP4, checked when the playlist arrives) + an HLS audio (or, with
+     * [audioOnly], one HLS audio).
      */
     fun plan(json: String, formatIds: String, audioOnly: Boolean): Plan {
         val info = JSONObject(json)
@@ -75,7 +80,7 @@ object HlsSection {
             f.optJSONObject("http_headers")?.let { h -> h.keys().forEach { k -> headers[k] = h.optString(k) } }
             val vcodec = f.optString("vcodec", "none")
             val isVideo = vcodec != "none" && vcodec.isNotEmpty() && vcodec != "null"
-            if (isVideo && !(vcodec.startsWith("avc1") || vcodec.startsWith("h264"))) {
+            if (isVideo && copyableVideo.none { vcodec.startsWith(it) }) {
                 throw Hls.Unsupported("video codec $vcodec")
             }
             if (isVideo && f.optString("acodec", "none").let { it != "none" && it != "null" && it.isNotEmpty() }) {
@@ -107,11 +112,15 @@ object HlsSection {
             .build()
     }
 
-    private class Job(val track: Int, val segment: Hls.Segment, val file: File)
+    /** [segment] null = the track's init segment (fMP4). */
+    private class Job(val track: Int, val segment: Hls.Segment?, val uri: String, val file: File) {
+        val startUs get() = segment?.startUs ?: Long.MIN_VALUE
+    }
 
     /**
      * Blocking. Downloads [window] (video time, margins included) for the section
-     * [range] into [dir] and assembles `<title>_<id>.mp4` (`.m4a` for audio only).
+     * [range] into [dir] and writes the section as `<title>_<id>.mp4` (`.m4a` for audio
+     * only). [onPhase] gets "cut" when the download is done; [onCutProgress] 0..100.
      * [onBytes] gets (bytes so far, estimated total) from the download threads; the
      * running calls are kept in [calls] so a cancel can abort them. Throws
      * InterruptedException when [cancelled], [Hls.Unsupported] / IOException otherwise.
@@ -126,6 +135,7 @@ object HlsSection {
         http: OkHttpClient = client,
         workers: Int = WORKERS,
         onPhase: (String) -> Unit = {},
+        onCutProgress: (Int) -> Unit = {},
         onBytes: (Long, Long) -> Unit,
     ): Outcome {
         val tracks = listOfNotNull(plan.video, plan.audio)
@@ -141,19 +151,35 @@ object HlsSection {
             val selected = playlists.map { Hls.select(it, startUs, endUs) }
             if (selected.any { it.isEmpty() }) throw Hls.Unsupported("window outside the playlist")
             val reachesEnd = playlists.zip(selected).all { (p, s) -> s.last().index == p.segments.last().index }
+            playlists.forEachIndexed { k, p ->
+                if (p.initUri != null && !tracks[k].video) throw Hls.Unsupported("fMP4 audio")
+            }
 
             val segDir = File(dir, "hls").apply { mkdirs() }
-            // Time order across both tracks, so the parts the cut needs first arrive first.
-            val jobs = selected.flatMapIndexed { k, segs ->
-                segs.map { s -> Job(k, s, File(segDir, "%d-%05d.%s".format(k, s.index, if (tracks[k].video) "ts" else "aac"))) }
-            }.sortedWith(compareBy({ it.segment.startUs }, { it.track }))
+            fun ext(k: Int) = when {
+                !tracks[k].video -> "aac"
+                playlists[k].initUri != null -> "m4s"
+                else -> "ts"
+            }
+            // Time order across both tracks, so the parts the cut needs first arrive first;
+            // an init segment before everything.
+            val jobs = (selected.flatMapIndexed { k, segs ->
+                segs.map { s -> Job(k, s, s.uri, File(segDir, "%d-%05d.%s".format(k, s.index, ext(k)))) }
+            } + playlists.mapIndexedNotNull { k, p ->
+                p.initUri?.let { Job(k, null, it, File(segDir, "%d-init.mp4".format(k))) }
+            }).sortedWith(compareBy({ it.startUs }, { it.track }))
             val estimate = SizeEstimate(
                 LongArray(jobs.size) { i ->
                     val j = jobs[i]
-                    Hls.sizeHint(j.segment.uri).takeIf { it > 0 }
-                        ?: (tracks[j.track].kbps * 125 * j.segment.durationUs / 1_000_000).toLong()
+                    val seg = j.segment
+                    when {
+                        seg == null -> 1_000L // init segments are below 1 KB (their slices hint is not their size)
+                        else -> Hls.sizeHint(seg.uri).takeIf { it > 0 }
+                            ?: (tracks[j.track].kbps * 125 * seg.durationUs / 1_000_000).toLong()
+                    }
                 },
-                IntArray(jobs.size) { jobs[it].track },
+                // Init segments in a group of their own, so their size doesn't skew the others.
+                IntArray(jobs.size) { if (jobs[it].segment == null) tracks.size else jobs[it].track },
             )
             val report = {
                 val (d, tot) = synchronized(estimate) { estimate.done to estimate.total }
@@ -167,7 +193,7 @@ object HlsSection {
                 pool.submit(Runnable {
                     if (stop()) return@Runnable
                     try {
-                        fetchSegment(http, tracks[job.track], job.segment.uri, job.file, calls, stop) { bytes, final ->
+                        fetchSegment(http, tracks[job.track], job.uri, job.file, calls, stop) { bytes, final ->
                             synchronized(estimate) {
                                 if (bytes < 0) estimate.restart(i) else if (final) estimate.finished(i, bytes) else estimate.progress(i, bytes)
                             }
@@ -184,23 +210,26 @@ object HlsSection {
             val bytes = synchronized(estimate) { estimate.done }
             Timing.log("hls-download", t, "segments=${jobs.size} bytes=$bytes workers=$workers formats=${plan.formatIds}")
 
-            onPhase("mux")
+            onPhase("cut")
             t = Timing.now()
             val ext = if (plan.video == null) "m4a" else "mp4"
             val out = File(dir, TikTok.fileName(plan.title, plan.id, ext))
-            val files = jobs.groupBy { it.track }.mapValues { (_, js) -> js.sortedBy { it.segment.index }.map { it.file } }
-            val videoFiles = if (plan.video != null) files[0].orEmpty() else emptyList()
-            val audioFiles = files[if (plan.video != null) 1 else 0].orEmpty()
-            val result = HlsAssembler.assemble(videoFiles, audioFiles, out, cancelled)
+            fun filesOf(k: Int) = jobs.filter { it.track == k && it.segment != null }.sortedBy { it.segment!!.index }.map { it.file }
+            val video = if (plan.video == null) null else {
+                val init = jobs.firstOrNull { it.track == 0 && it.segment == null }?.file
+                if (init != null) HlsAssembler.Video.Fmp4(init, filesOf(0)) else HlsAssembler.Video.Ts(filesOf(0))
+            }
+            val audioFiles = filesOf(if (plan.video != null) 1 else 0)
+            val result = HlsAssembler.assembleSection(video, audioFiles, out, range, cancelled, onCutProgress)
             segDir.deleteRecursively()
-            Timing.log("hls-mux", t, "videoFrames=${result.videoFrames} audioFrames=${result.audioFrames}")
+            Timing.log("hls-cut", t, "path=copy codec=${result.videoCodec ?: "none"} videoFrames=${result.videoFrames} " +
+                "audioFrames=${result.audioFrames} bytes=${out.length()}")
 
-            val slack = if (reachesEnd) Long.MAX_VALUE / 4 else 0L
-            if (!result.covers(range.startMs * 1000, range.endMs * 1000, slack)) {
+            if (!result.report.covers(range.startMs * 1000, reachesEnd, CopyCutter.START_SLACK_US)) {
                 out.delete()
                 throw Hls.Unsupported("the segments don't cover the section")
             }
-            return Outcome(out, HlsTiming.cutRange(range, result.windowStartUs), result, bytes, jobs.size)
+            return Outcome(out, result, bytes, jobs.size)
         } finally {
             pool.shutdownNow()
         }

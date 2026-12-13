@@ -28,6 +28,7 @@ import androidx.core.content.ContextCompat
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
+import java.io.IOException
 import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -292,7 +293,8 @@ class DownloadService : Service() {
             } else null
             if (section != null) cut = section.second
             var file = viaWorker ?: section?.first ?: downloadWithYtdlp(task, dir, titleFile, pathFile)
-            task.clip?.let { clip ->
+            // Own HLS sections come out cut already (cut == null).
+            if (section == null || cut != null) task.clip?.let { clip ->
                 val t = Timing.now()
                 val (cutFile, how) = cutSection(task, file, cut ?: clip, clip)
                 file = cutFile
@@ -441,14 +443,15 @@ class DownloadService : Service() {
 
     /**
      * Downloads only [range] plus margins with yt-dlp's --download-sections (see
-     * [Sections]). Returns the file and [range] relative to it, or null after cleaning
-     * up when that failed in a way the full download might not (then the caller
-     * downloads the whole video). Errors that the full download would hit as well
+     * [Sections]). Returns the file and [range] relative to it (null: the file is the
+     * finished section, see [downloadSectionHls]), or null after cleaning up when that
+     * failed in a way the full download might not (then the caller downloads the whole
+     * video). Errors that the full download would hit as well
      * (private, gone, login, offline, full disk) and cancel are thrown.
      */
     private fun downloadSection(
         task: Task, dir: File, titleFile: File, pathFile: File, range: ClipRange,
-    ): Pair<File, ClipRange>? {
+    ): Pair<File, ClipRange?>? {
         Ytdl.ensureInit(this)
         if (task.cancelled) throw YoutubeDL.CanceledException()
         val window = Sections.window(range)
@@ -555,7 +558,7 @@ class DownloadService : Service() {
      * it, or null after cleaning up on any failure (the caller then uses yt-dlp's
      * section download). Throws only when the task was cancelled.
      */
-    private fun downloadSectionHls(task: Task, dir: File, range: ClipRange, window: ClipRange): Pair<File, ClipRange>? {
+    private fun downloadSectionHls(task: Task, dir: File, range: ClipRange, window: ClipRange): Pair<File, ClipRange?>? {
         if (task.format !in setOf("mp4", "webm", "m4a")) return null
         val started = Timing.now()
         try {
@@ -578,7 +581,15 @@ class DownloadService : Service() {
             t = Timing.now()
             val out = HlsSection.download(
                 plan, range, window, dir, task.calls, { task.cancelled },
-                onPhase = { setProcessing(task) },
+                // The section is cut while the segments are put together.
+                onPhase = { setClipping(task) },
+                onCutProgress = { pct ->
+                    synchronized(task) {
+                        task.progress = pct.toDouble()
+                        emit(task)
+                        updateNotification()
+                    }
+                },
             ) { done, total ->
                 synchronized(task) {
                     if (task.state != "running") return@synchronized
@@ -590,7 +601,9 @@ class DownloadService : Service() {
             }
             Timing.log("hls-section", started, "segments=${out.segments} bytes=${out.bytes}")
             task.path = "hls"
-            return out.file to out.cut
+            val named = File(dir, Clips.fileName(out.file.name, range, Clips.outputExtension(task.format)))
+            if (named.name != out.file.name && !out.file.renameTo(named)) throw IOException("could not rename the section")
+            return named to null
         } catch (e: Throwable) {
             if (task.cancelled || e is YoutubeDL.CanceledException || e is InterruptedException) {
                 throw YoutubeDL.CanceledException()
@@ -695,6 +708,16 @@ class DownloadService : Service() {
             return null
         } finally {
             task.calls.clear()
+        }
+    }
+
+    private fun setClipping(task: Task) {
+        synchronized(task) {
+            task.state = "clipping"
+            task.progress = 0.0
+            task.eta = -1
+            emit(task, force = true)
+            updateNotification(force = true)
         }
     }
 
