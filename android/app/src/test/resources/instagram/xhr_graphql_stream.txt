@@ -1,0 +1,2 @@
+for (;;);{"data":{"xdt_api__v1__media__shortcode__web_info":{"items":[{"code":"DExAmPlE04d","pk":"3500000000000000040","media_type":1,"user":{"username":"example.user"},"caption":null,"image_versions2":{"candidates":[{"url":"https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/x1_1080.jpg?_nc_ht=example","width":1080,"height":1350}]}}]}},"extensions":{"is_final":false}}
+{"label":"PolarisPostRootQuery$defer$comments","data":{"comments":[]},"extensions":{"is_final":true}}

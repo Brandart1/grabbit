@@ -118,6 +118,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     // TikTok path: Worker API call and direct MP4 download with progress.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Instagram posts through a hidden WebView: document-start script, X-Requested-With off.
+    implementation("androidx.webkit:webkit:1.14.0")
     // Exact section cuts on the device (re-encode), independent of yt-dlp/ffmpeg.
     implementation("androidx.media3:media3-transformer:$media3")
     implementation("androidx.media3:media3-effect:$media3")

@@ -60,17 +60,64 @@ object InstagramClient {
      * Blocking. The post behind [url] (a `/p/` link). Throws [Instagram.InstagramException]
      * (login_required, private, unavailable, unsupported) or IOException (network).
      * [onCall] gets each running call (null when it is over), so a cancel can abort it.
+     *
+     * Order: the hidden WebView ([InstagramWebView], with [context]) first, because the
+     * phone's plain requests got only "login required" in the 2.0.0-alpha.7 test (no
+     * browser TLS fingerprint, which yt-dlp itself needs curl-cffi for); then the
+     * native requests ([fetch]) when the WebView is missing, timed out or found nothing,
+     * but not after it saw Instagram's login page (they would see it too). Posts are
+     * read one at a time, so the Grab page's info and the download that follows share
+     * one page load through the cache.
      */
-    fun post(url: String, onCall: (Call?) -> Unit = {}): Instagram.Post {
+    fun post(
+        url: String,
+        onCall: (Call?) -> Unit = {},
+        context: android.content.Context? = null,
+        cancelled: () -> Boolean = { false },
+    ): Instagram.Post {
         val shortcode = Instagram.postShortcode(url)
             ?: throw Instagram.InstagramException("unsupported", "Not an Instagram post link")
-        val now = System.currentTimeMillis()
-        cache.get(shortcode, now)?.let { return it }
-        val t = Timing.now()
-        val post = fetch(shortcode, onCall)
-        Timing.log("instagram-post", t, "items=${post.items.size} images=${post.imageCount}")
-        cache.put(shortcode, post, System.currentTimeMillis())
-        return post
+        cache.get(shortcode, System.currentTimeMillis())?.let { return it }
+        synchronized(this) {
+            cache.get(shortcode, System.currentTimeMillis())?.let {
+                Log.i(TAG, "post: read meanwhile, from the cache")
+                return it
+            }
+            val t = Timing.now()
+            var webError: Throwable? = null
+            if (context != null) {
+                try {
+                    val post = InstagramWebView.read(context, shortcode, cancelled)
+                    if (post.items.isEmpty()) throw Instagram.InstagramException("unsupported", "No pictures or videos in this post")
+                    Timing.log("instagram-post", t, "via=webview items=${post.items.size} images=${post.imageCount}")
+                    cache.put(shortcode, post, System.currentTimeMillis())
+                    return post
+                } catch (e: InterruptedException) {
+                    throw e
+                } catch (e: Throwable) {
+                    if (cancelled()) throw InterruptedException("cancelled")
+                    webError = e
+                    val code = (e as? Instagram.InstagramException)?.code
+                    Log.i(TAG, "post: webview gave up (${code ?: e.javaClass.simpleName})")
+                    if (code == "login_required" && e.message == Instagram.LOGIN_PAGE_MESSAGE) throw e
+                    if (code == "unavailable") throw e
+                }
+            }
+            Log.i(TAG, "post: native requests")
+            val post = try {
+                fetch(shortcode, onCall)
+            } catch (e: Throwable) {
+                if (e is InterruptedException || cancelled()) throw e
+                Log.i(TAG, "post: native requests gave up (${(e as? Instagram.InstagramException)?.code ?: e.javaClass.simpleName})")
+                // The WebView's reason is the more telling one, unless it had none.
+                val w = webError
+                if (w is Instagram.InstagramException) throw w
+                throw e
+            }
+            Timing.log("instagram-post", t, "via=native items=${post.items.size} images=${post.imageCount}")
+            cache.put(shortcode, post, System.currentTimeMillis())
+            return post
+        }
     }
 
     private fun fetch(shortcode: String, onCall: (Call?) -> Unit): Instagram.Post {

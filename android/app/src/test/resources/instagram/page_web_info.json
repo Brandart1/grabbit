@@ -1,0 +1,11 @@
+{"require":[["ScheduledServerJS","handle",null,[{"__bbox":{"require":[["RelayPrefetchedStreamCache","next",[],["adp_PolarisPostRootQueryRelayPreloader_2",{"__bbox":{"complete":true,"result":{"data":{
+"xdt_api__v1__discover__related_posts":{"items":[{"code":"DOtHeR00zz","pk":"3500000000000000999","image_versions2":{"candidates":[{"url":"https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/other_1080.jpg?_nc_ht=example","width":1080,"height":1080}]}}]},
+"xdt_api__v1__media__shortcode__web_info":{"items":[{"code":"DExAmPlE03c","pk":"3500000000000000030","media_type":8,
+"user":{"pk":"1000","username":"example.user","full_name":"Example User"},
+"caption":{"text":"Three things\nsecond line"},
+"carousel_media":[
+ {"media_type":1,"image_versions2":{"candidates":[{"url":"https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/c1_1440.jpg?_nc_ht=example","width":1440,"height":1800},{"url":"https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/c1_640.jpg?_nc_ht=example","width":640,"height":800}]},"video_versions":null},
+ {"media_type":2,"image_versions2":{"candidates":[{"url":"https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/c2_cover.jpg?_nc_ht=example","width":720,"height":1280}]},"video_versions":[{"type":101,"url":"https://scontent-xx1-1.cdninstagram.com/o1/v/t16/c2_720.mp4?_nc_ht=example","width":720,"height":1280},{"type":102,"url":"https://scontent-xx1-1.cdninstagram.com/o1/v/t16/c2_480.mp4?_nc_ht=example","width":480,"height":854}]},
+ {"media_type":1,"image_versions2":{"candidates":[{"url":"https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/c3_1080.jpg?_nc_ht=example","width":1080,"height":1080}]}}
+]}]}
+}},"extensions":{"is_final":true}}}]]]}}]]]}

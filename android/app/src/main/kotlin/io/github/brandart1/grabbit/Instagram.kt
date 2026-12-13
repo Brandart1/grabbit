@@ -174,22 +174,36 @@ object Instagram {
 
     /**
      * Looks through any JSON value for the post: `xig_polaris_media.if_not_gated_logged_out`
-     * (the current web answer), else the older `xdt_shortcode_media` / `shortcode_media`.
+     * (the logged-out web answer), `xdt_api__v1__media__shortcode__web_info.items[0]` (the
+     * post page's own query, as gallery-dl reads it), else the older `xdt_shortcode_media` /
+     * `shortcode_media`. With [shortcode], also any v1/GraphQL media object whose `code` /
+     * `shortcode` is that post (the page holds other posts too, e.g. "more posts"), and
+     * objects of the keys above that belong to another post are skipped.
      */
-    fun find(json: Any?): Found {
+    fun find(json: Any?, shortcode: String? = null): Found {
         var gated = false
         var older: JSONObject? = null
+        var matched: JSONObject? = null
+        fun mine(o: JSONObject): Boolean {
+            if (shortcode == null) return true
+            val code = o.optString("code").ifEmpty { o.optString("shortcode") }
+            return code.isEmpty() || code == shortcode
+        }
         fun walk(v: Any?, depth: Int): JSONObject? {
-            if (depth > 64) return null
+            if (depth > 96) return null
             when (v) {
                 is JSONObject -> {
                     v.optJSONObject("xig_polaris_media")?.let { m ->
-                        m.optJSONObject("if_not_gated_logged_out")?.let { return it }
-                        gated = true
+                        m.optJSONObject("if_not_gated_logged_out")?.takeIf(::mine)?.let { return it }
+                        if (m.optJSONObject("if_not_gated_logged_out") == null) gated = true
                     }
+                    v.optJSONObject("xdt_api__v1__media__shortcode__web_info")?.optJSONArray("items")
+                        ?.optJSONObject(0)?.takeIf(::mine)?.let { return it }
                     if (older == null) {
-                        older = v.optJSONObject("xdt_shortcode_media") ?: v.optJSONObject("shortcode_media")
+                        older = (v.optJSONObject("xdt_shortcode_media") ?: v.optJSONObject("shortcode_media"))
+                            ?.takeIf(::mine)
                     }
+                    if (matched == null && shortcode != null && isMediaOf(v, shortcode)) matched = v
                     for (key in v.keys()) walk(v.opt(key), depth + 1)?.let { return it }
                 }
                 is JSONArray -> for (i in 0 until v.length()) walk(v.opt(i), depth + 1)?.let { return it }
@@ -198,14 +212,35 @@ object Instagram {
         }
         walk(json, 0)?.let { return Found.Media(it) }
         older?.let { return Found.Media(it) }
+        matched?.let { return Found.Media(it) }
         return if (gated) Found.Gated else Found.Nothing
     }
 
+    /** A media object (v1 or GraphQL shape) of the post [shortcode]. */
+    private fun isMediaOf(o: JSONObject, shortcode: String): Boolean {
+        val code = o.optString("code").ifEmpty { o.optString("shortcode") }
+        if (code != shortcode) return false
+        return listOf(
+            "carousel_media", "image_versions2", "video_versions",
+            "edge_sidecar_to_children", "display_resources", "display_url", "video_url",
+        ).any { o.has(it) && !o.isNull(it) }
+    }
+
     /** [find] on a response body that should be JSON (Instagram may answer with HTML). */
-    fun findInJson(body: String): Found {
-        val text = body.trimStart().removePrefix("for (;;);")
-        val json = runCatching { JSONObject(text) }.getOrNull() ?: return Found.Nothing
-        return find(json)
+    fun findInJson(body: String, shortcode: String? = null): Found {
+        val text = body.trimStart().removePrefix("for (;;);").trim()
+        runCatching { JSONObject(text) }.getOrNull()?.let { return find(it, shortcode) }
+        // Relay answers may be several JSON objects, one per line (streamed parts).
+        var gated = false
+        for (line in text.lineSequence()) {
+            val json = runCatching { JSONObject(line.trim()) }.getOrNull() ?: continue
+            when (val f = find(json, shortcode)) {
+                is Found.Media -> return f
+                Found.Gated -> gated = true
+                Found.Nothing -> {}
+            }
+        }
+        return if (gated) Found.Gated else Found.Nothing
     }
 
     private val sjs = Regex("<script\\b[^>]+\\bdata-sjs>(\\{.+?\\})</script>", RegexOption.DOT_MATCHES_ALL)
@@ -298,6 +333,136 @@ object Instagram {
 
     private fun firstLine(text: String?): String? =
         text?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() }?.take(100)
+
+    // ---- the post page in a WebView ([InstagramWebView]) -----------------------------------
+
+    /**
+     * What [InstagramWebView]'s page script reports (JSON, see `InstagramWebView.PAGE_SCRIPT`):
+     * `path` (location.pathname), `loginForm` (a username field is on the page),
+     * `notFound` ("this page isn't available"), `scripts` (texts of the page's JSON
+     * `<script>` tags that mention the shortcode), `captured` (bodies of the page's own
+     * XHR/fetch answers that mention it), `dom` (the post's `<img>`/`<video>`: `type`,
+     * `src`, `srcset`, `width`, `height`, `alt`).
+     */
+    data class PageCheck(
+        val post: Post?,
+        /** Where the post came from: script | xhr | dom. */
+        val via: String?,
+        /** Instagram sent its login page instead of the post. */
+        val loginWall: Boolean,
+        val gone: Boolean,
+        /** A login form or only the logged-in object: a login wall if nothing else turns up. */
+        val loginHint: Boolean,
+        val scripts: Int,
+        val captured: Int,
+        val domItems: Int,
+    )
+
+    /**
+     * Chrome's user agent from WebView's default one: without "; wv" (WebView's marker),
+     * "Version/4.0" and "Build/…" (Chrome on Android sends neither), e.g.
+     * "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko)
+     * Chrome/131.0.6778.39 Mobile Safari/537.36".
+     */
+    fun chromeUserAgent(webViewDefault: String): String =
+        webViewDefault
+            .replace("; wv)", ")")
+            .replace("; wv", "")
+            .replace(Regex(" Build/[^;)]*"), "")
+            .replace(Regex("Version/\\d+(\\.\\d+)* "), "")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+
+    /** Navigations the hidden WebView may follow: Instagram's own https pages only (no app links). */
+    fun isWebViewAllowed(scheme: String?, host: String?): Boolean {
+        if (scheme != "https" || host == null) return false
+        val h = host.lowercase()
+        return h == "instagram.com" || h.endsWith(".instagram.com")
+    }
+
+    /** For logs (never the link): what kind of page a path is. */
+    fun pathKind(path: String?): String = when {
+        path == null -> "none"
+        path.startsWith("/p/") || path.startsWith("/reel/") -> "post"
+        isLoginPath(path) -> "login"
+        path == "/" || path.isEmpty() -> "home"
+        else -> "other"
+    }
+
+    /** The error message when the WebView ended on Instagram's login page. */
+    const val LOGIN_PAGE_MESSAGE = "Instagram showed its login page (too many posts opened without a login?)"
+
+    /** Login, challenge and suspension pages: Instagram wants a login (or rate-limits). */
+    fun isLoginPath(path: String) =
+        listOf("/accounts/login", "/challenge", "/accounts/suspended", "/accounts/emailsignup").any { path.startsWith(it) }
+
+    /**
+     * Reads one page report. [allowDom]: also build the post from the page's pictures
+     * (only when the JSON never showed up: it misses carousel items that aren't loaded
+     * yet and the caption).
+     */
+    fun checkPage(report: String, shortcode: String, allowDom: Boolean): PageCheck {
+        val o = runCatching { JSONObject(report) }.getOrNull()
+            ?: return PageCheck(null, null, false, false, false, 0, 0, 0)
+        val path = o.optString("path")
+        val scripts = o.optJSONArray("scripts")?.strings().orEmpty()
+        val captured = o.optJSONArray("captured")?.strings().orEmpty()
+        val dom = o.optJSONArray("dom")?.objects().orEmpty().mapNotNull(::domItem).distinctBy { it.url.substringBefore('?') }
+        fun result(post: Post?, via: String?, login: Boolean = false, gone: Boolean = false, hint: Boolean = false) =
+            PageCheck(post, via, login, gone, hint, scripts.size, captured.size, dom.size)
+        if (isLoginPath(path)) return result(null, null, login = true)
+        var gated = false
+        for ((via, texts) in listOf("script" to scripts, "xhr" to captured)) {
+            for (text in texts) {
+                when (val f = findInJson(text, shortcode)) {
+                    is Found.Media -> {
+                        val post = parse(f.media, shortcode)
+                        if (post.items.isNotEmpty()) return result(post, via)
+                    }
+                    Found.Gated -> gated = true
+                    Found.Nothing -> {}
+                }
+            }
+        }
+        if (o.optBoolean("notFound")) return result(null, null, gone = true)
+        if (allowDom && dom.isNotEmpty()) {
+            return result(Post(shortcode, null, null, dom), "dom")
+        }
+        return result(null, null, hint = gated || o.optBoolean("loginForm"))
+    }
+
+    private fun JSONArray.strings(): List<String> = (0 until length()).mapNotNull { optString(it, null) }
+
+    /**
+     * The largest candidate of an `<img srcset>` ("url 640w, url 1080w"); a URL may
+     * contain commas, but never whitespace.
+     */
+    fun largestInSrcset(srcset: String): Pair<String, Int>? =
+        Regex("(\\S+)\\s+(\\d+)w").findAll(srcset)
+            .map { it.groupValues[1].trimStart(',') to it.groupValues[2].toInt() }
+            .filter { it.first.isNotEmpty() }
+            .maxByOrNull { it.second }
+
+    private fun domItem(o: JSONObject): Item? {
+        fun mediaUrl(s: String?): String? = s?.takeIf { it.startsWith("https://") }
+            ?.takeIf { u -> runCatching { java.net.URI(u).host }.getOrNull()?.let(::isMediaHost) == true }
+        val w = o.optInt("width")
+        val h = o.optInt("height")
+        return when (o.optString("type")) {
+            "video" -> mediaUrl(o.optString("src"))?.let { Item(Type.VIDEO, it, w, h, null) }
+            "image" -> {
+                // Avatars ("…'s profile picture") and small thumbnails are not the post.
+                if (o.optString("alt").contains("profile picture", ignoreCase = true)) return null
+                val best = largestInSrcset(o.optString("srcset"))?.takeIf { mediaUrl(it.first) != null }
+                val url = best?.first ?: mediaUrl(o.optString("src")) ?: return null
+                val width = best?.second ?: w
+                if (width < 320) return null
+                val height = if (best != null && w > 0 && h > 0) (best.second.toLong() * h / w).toInt() else h
+                Item(Type.IMAGE, url, width, height, url)
+            }
+            else -> null
+        }
+    }
 
     // ---- output ---------------------------------------------------------------------------
 

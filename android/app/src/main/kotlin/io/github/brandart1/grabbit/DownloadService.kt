@@ -1054,7 +1054,7 @@ class DownloadService : Service() {
             }
         }
         val post = try {
-            InstagramClient.post(task.url, track)
+            InstagramClient.post(task.url, track, this) { task.cancelled }
         } catch (e: Throwable) {
             if (task.cancelled || e is InterruptedException) throw YoutubeDL.CanceledException()
             Log.w(TAG, "Instagram post extractor failed, trying yt-dlp: ${e.javaClass.simpleName}")

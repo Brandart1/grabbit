@@ -346,7 +346,7 @@ abstract class GrabbitActivity : FlutterActivity() {
         }
         Ytdl.io.execute {
             try {
-                val info = Instagram.infoMap(InstagramClient.post(url))
+                val info = Instagram.infoMap(InstagramClient.post(url, context = applicationContext))
                 main.post { result.success(info) }
             } catch (e: Instagram.InstagramException) {
                 main.post { result.error(e.code, e.message, null) }
