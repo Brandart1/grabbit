@@ -6,11 +6,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 import java.util.concurrent.TimeUnit
 
 /**
  * Network side of the TikTok path: asks the `grabbit-api` Worker for the formats
- * and downloads the chosen MP4 straight from TikTok's CDN (no bytes go through
+ * and downloads the chosen files straight from TikTok's CDN (no bytes go through
  * the Worker). Every failure is an exception; the caller then falls back to yt-dlp.
  */
 object WorkerClient {
@@ -59,22 +61,51 @@ object WorkerClient {
     }
 
     /**
-     * Blocking. Downloads [format] to [dest] (via a .part file), trying its fallback
-     * URLs in turn. [onProgress] gets 0..100 (or -1 when the size is unknown) and the
-     * ETA in seconds (-1 unknown).
+     * Blocking. Downloads each [jobs] item in parallel (a video-only gear and its sound),
+     * each through a .part file and its fallback URLs. The running calls are kept in
+     * [calls] so a cancel can abort them. [onBytes] gets (job index, bytes so far, total
+     * bytes or 0) from the download threads. The first failure aborts the others and is
+     * thrown; a cancel throws InterruptedException.
      */
-    fun download(
-        format: TikTok.Format,
-        dest: File,
-        onCall: (Call?) -> Unit,
+    fun downloadAll(
+        jobs: List<Pair<TikTok.Media, File>>,
+        calls: MutableSet<Call>,
         cancelled: () -> Boolean,
-        onProgress: (Double, Int) -> Unit,
+        onBytes: (Int, Long, Long) -> Unit,
+    ) {
+        if (jobs.size == 1) {
+            download(jobs[0].first, jobs[0].second, calls, cancelled) { d, t -> onBytes(0, d, t) }
+            return
+        }
+        val failure = AtomicReference<Throwable?>(null)
+        val stop = { cancelled() || failure.get() != null }
+        val threads = jobs.mapIndexed { i, (media, dest) ->
+            thread(name = "tiktok-download-$i") {
+                try {
+                    download(media, dest, calls, stop) { d, t -> onBytes(i, d, t) }
+                } catch (e: Throwable) {
+                    if (failure.compareAndSet(null, e)) calls.forEach { it.cancel() }
+                }
+            }
+        }
+        threads.forEach { it.join() }
+        if (cancelled()) throw InterruptedException("cancelled")
+        failure.get()?.let { throw it }
+    }
+
+    /** Blocking. One file, trying its fallback URLs in turn. */
+    private fun download(
+        media: TikTok.Media,
+        dest: File,
+        calls: MutableSet<Call>,
+        cancelled: () -> Boolean,
+        onBytes: (Long, Long) -> Unit,
     ) {
         var last: Exception? = null
-        for (url in listOf(format.url) + format.fallbackUrls) {
+        for (url in listOf(media.url) + media.fallbackUrls) {
             if (cancelled()) throw InterruptedException("cancelled")
             try {
-                downloadOne(url, format, dest, onCall, cancelled, onProgress)
+                downloadOne(url, media, dest, calls, cancelled, onBytes)
                 return
             } catch (e: IOException) {
                 if (cancelled()) throw InterruptedException("cancelled")
@@ -86,30 +117,31 @@ object WorkerClient {
 
     private fun downloadOne(
         url: String,
-        format: TikTok.Format,
+        media: TikTok.Media,
         dest: File,
-        onCall: (Call?) -> Unit,
+        calls: MutableSet<Call>,
         cancelled: () -> Boolean,
-        onProgress: (Double, Int) -> Unit,
+        onBytes: (Long, Long) -> Unit,
     ) {
         val parsed = url.toHttpUrlOrNull() ?: throw WorkerException("bad media URL")
         // Never send TikTok's cookies anywhere but TikTok's own hosts.
         if (!parsed.isHttps || !TikTok.isMediaHost(parsed.host)) throw WorkerException("unexpected media host")
         val request = Request.Builder().url(parsed).apply {
-            format.headers.forEach { (k, v) -> if (k.isNotBlank()) header(k, v) }
+            media.headers.forEach { (k, v) -> if (k.isNotBlank()) header(k, v) }
         }.build()
         val part = File(dest.parentFile, dest.name + ".part")
         val call = client.newCall(request)
-        onCall(call)
+        calls.add(call)
+        if (cancelled()) call.cancel()
         try {
             call.execute().use { r ->
                 if (!r.isSuccessful) throw WorkerException("media HTTP ${r.code}")
                 val body = r.body ?: throw WorkerException("empty media response")
                 val type = body.contentType()?.toString()?.lowercase() ?: ""
                 if (type.startsWith("text/") || type.contains("json")) throw WorkerException("not a video ($type)")
-                val total = body.contentLength().takeIf { it > 0 } ?: format.size.takeIf { it > 0 } ?: -1L
-                val started = System.nanoTime()
+                val total = body.contentLength().takeIf { it > 0 } ?: media.size.takeIf { it > 0 } ?: 0L
                 var done = 0L
+                onBytes(0, total)
                 body.byteStream().use { input ->
                     part.outputStream().use { out ->
                         val buf = ByteArray(1 shl 16)
@@ -119,13 +151,7 @@ object WorkerClient {
                             if (n < 0) break
                             out.write(buf, 0, n)
                             done += n
-                            if (total > 0) {
-                                val secs = (System.nanoTime() - started) / 1e9
-                                val eta = if (done > 0 && secs > 0.5) ((total - done) * secs / done).toInt() else -1
-                                onProgress((done * 100.0 / total).coerceAtMost(100.0), eta)
-                            } else {
-                                onProgress(-1.0, -1)
-                            }
+                            onBytes(done, total)
                         }
                     }
                 }
@@ -140,7 +166,7 @@ object WorkerClient {
             part.delete()
             throw e
         } finally {
-            onCall(null)
+            calls.remove(call)
         }
     }
 }

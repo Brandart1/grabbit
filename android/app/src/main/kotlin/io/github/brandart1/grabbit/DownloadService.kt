@@ -66,8 +66,8 @@ class DownloadService : Service() {
         @Volatile var progress = -1.0
         @Volatile var eta = -1
         @Volatile var title: String? = null
-        /** The running HTTP call of the TikTok (Worker) path, so cancel can abort it. */
-        @Volatile var call: okhttp3.Call? = null
+        /** The running HTTP calls of the TikTok (Worker) path, so cancel can abort them. */
+        val calls: MutableSet<okhttp3.Call> = ConcurrentHashMap.newKeySet()
         var lastEmit = 0L
     }
 
@@ -119,7 +119,7 @@ class DownloadService : Service() {
         fun cancel(taskId: String) {
             val task = tasks[taskId] ?: return
             task.cancelled = true
-            task.call?.cancel()
+            task.calls.forEach { it.cancel() }
             // Kills the yt-dlp process if it is running; execute() then throws CanceledException.
             Ytdl.io.execute { runCatching { YoutubeDL.getInstance().destroyProcessById(taskId) } }
         }
@@ -454,41 +454,67 @@ class DownloadService : Service() {
     }
 
     /**
-     * The TikTok path: the `grabbit-api` Worker resolves the link, the file comes
-     * straight from TikTok's CDN. Returns null on any failure (after cleaning up), so
-     * the caller uses yt-dlp instead; throws only when the task was cancelled.
+     * The TikTok path: the `grabbit-api` Worker resolves the link, the files come
+     * straight from TikTok's CDN. A video-only gear and its sound are downloaded in
+     * parallel and muxed ([Muxer]); M4A from a separate sound file is remuxed. Returns
+     * null on any failure (after cleaning up), so the caller uses yt-dlp instead; throws
+     * only when the task was cancelled.
      */
     private fun downloadViaWorker(task: Task, dir: File): File? {
         try {
             val track: (okhttp3.Call?) -> Unit = { c ->
-                task.call = c
-                if (task.cancelled) c?.cancel()
+                if (c != null) {
+                    task.calls.add(c)
+                    if (task.cancelled) c.cancel()
+                } else {
+                    task.calls.clear()
+                }
             }
             val video = WorkerClient.resolve(task.url, track)
             if (task.cancelled) throw YoutubeDL.CanceledException()
-            val format = TikTok.pick(video.formats, task.format, task.quality) ?: return null
+            val choice = TikTok.choose(video, task.format, task.quality) ?: return null
             if (task.title == null) task.title = video.title
             val mp4 = File(dir, TikTok.fileName(video.title, video.id, "mp4"))
+            val m4a = File(dir, TikTok.fileName(video.title, video.id, "m4a"))
+            val jobs = mutableListOf<Pair<TikTok.Media, File>>()
+            // Raw DASH parts get their own names; only the muxed result is kept.
+            val videoFile = choice.video?.let { if (choice.audio == null) mp4 else File(dir, "video.part.mp4") }
+            val audioFile = choice.audio?.let { File(dir, "audio.part.mp4") }
+            choice.video?.let { jobs += it to videoFile!! }
+            choice.audio?.let { jobs += it to audioFile!! }
             task.state = "running"
             task.progress = 0.0
             task.eta = -1
             emit(task, force = true)
             updateNotification(force = true)
-            WorkerClient.download(format, mp4, track, { task.cancelled }) { pct, eta ->
-                task.progress = pct
-                task.eta = eta
-                emit(task)
-                updateNotification()
+            val progress = TikTok.Progress(jobs.map { it.first.size }, System.nanoTime())
+            WorkerClient.downloadAll(jobs, task.calls, { task.cancelled }) { i, done, total ->
+                val (pct, eta) = progress.update(i, done, total, System.nanoTime())
+                synchronized(task) {
+                    task.progress = pct
+                    task.eta = eta
+                    emit(task)
+                    updateNotification()
+                }
             }
             if (task.cancelled) throw YoutubeDL.CanceledException()
+
+            if (videoFile != null && audioFile != null) {
+                setProcessing(task)
+                Muxer.mux(listOf(videoFile to Muxer.VIDEO, audioFile to Muxer.AUDIO), mp4) { task.cancelled }
+                videoFile.delete()
+                audioFile.delete()
+            }
+            if (audioFile != null && videoFile == null) {
+                // M4A: the sound file is a fragmented MP4; make it a normal M4A.
+                setProcessing(task)
+                Muxer.mux(listOf(audioFile to Muxer.AUDIO), m4a) { task.cancelled }
+                audioFile.delete()
+                return m4a
+            }
             // M4A sections are cut from the MP4 by cutSection (audio only).
             if (task.format != "m4a" || task.clip != null) return mp4
-            task.state = "processing"
-            task.progress = -1.0
-            task.eta = -1
-            emit(task, force = true)
-            updateNotification(force = true)
-            val m4a = File(dir, TikTok.fileName(video.title, video.id, "m4a"))
+            setProcessing(task)
             Clipper.extractAudio(this, mp4, m4a, { task.cancelled }) {}
             mp4.delete()
             return m4a
@@ -505,8 +531,16 @@ class DownloadService : Service() {
             updateNotification(force = true)
             return null
         } finally {
-            task.call = null
+            task.calls.clear()
         }
+    }
+
+    private fun setProcessing(task: Task) {
+        task.state = "processing"
+        task.progress = -1.0
+        task.eta = -1
+        emit(task, force = true)
+        updateNotification(force = true)
     }
 
     /**
