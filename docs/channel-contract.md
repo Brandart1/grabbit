@@ -445,7 +445,8 @@ The service owns the result of every download:
 - Extra PlatformException codes: `bad_args`, `file_missing`, `no_app`, `native_error`, `busy`.
 - keepCopy on Android 7–9 asks for WRITE_EXTERNAL_STORAGE. If denied, or if the copy fails, `done` arrives with `savedUri: null`
   and `copyError` set (not an error).
-- JVM unit tests for `LinkKind` + `DownloadSettings.forKind`, `Instagram` (made-up fixtures in `src/test/resources/instagram/`)
+- JVM unit tests for `DownloadQueue` (persistence JSON, notification summary), `SmallCopy` (plan, cache),
+  `LinkKind` + `DownloadSettings.forKind`, `Instagram` (made-up fixtures in `src/test/resources/instagram/`)
   + `ImageFiles` + `TimedCache`, `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`, `ClipRange`, `Clips`, `InfoJson`, `Mp3Cutter`, `TikTok`,
   `Hls`/`TsDemuxer`/`Adts`/`HlsTiming`/`HlsAssembler`/`HlsSection.plan`, `VideoTrim`/`AudioTrim`/`CopyCutter`/`Mp4Durations`/
   `Vp9Config`/`OpusConfig` (small ffmpeg-made TS/ADTS/MP4/WebM fixtures, results read back with media3's Mp4Extractor; `src/test/java/android/...` holds JVM stand-ins for TextUtils/Pair/SparseArray), `EtaEstimator`,
