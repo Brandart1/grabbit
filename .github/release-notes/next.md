@@ -4,3 +4,4 @@
 - Separate defaults per kind of link in Settings: YouTube, TikTok, Instagram reels and videos, Instagram posts (picture format) and other sites. Your current default is the starting value for all of them.
 - Sharing a link uses the default for its kind; the Grab page preselects it.
 - Clearer messages when Instagram wants a login or a post is private or gone.
+- TikTok photo slideshows are saved as pictures (all of them, in order) instead of failing. They use the same picture format as Instagram posts; the setting is now called "Picture posts".

@@ -16,7 +16,7 @@ Both sides must match this file. Change it together with the code.
 | `getShareTask` | – | `null` when not a share launch, else `{url: String?, taskId: String?, event: Map?}`: `url` = the link found in the shared text (null → Dart shows "couldn't find a link"); `taskId` = the download the native side already started for it (null → Dart starts one with `startDownload`); `event` = that task's newest progress event (same map as on the EventChannel; it may already be `done`/`error`). Dart must listen to the EventChannel **before** calling this, so nothing is missed in between. |
 | `startDownload` | `{url: String, format: "mp4"\|"webm"\|"m4a"\|"mp3", quality: "max"\|"best"\|"1080"\|"720"\|"smallest", keepCopy: bool, clipStartMs: int?, clipEndMs: int?, imageFormat: "jpg"\|"png"\|"webp"?}` | `String` taskId. `imageFormat` (missing or unknown = jpg) only matters for Instagram posts with pictures (see "Instagram posts"); `format`/`quality` are then used if the post turns out to have videos only. Download runs in a foreground service. The calling activity becomes the task's owner (see "Who presents the result"). `clipStartMs`/`clipEndMs` (both or neither; start ≥ 0, end − start ≥ 1000) = keep only that section, see "Sections"; else `PlatformException(code: "bad_args")`. The share pop-up never sends them. |
 | `getInfo` | `{url: String}` | `{title: String?, durationMs: int?, thumbnailUrl: String?, previewUrl: String?, previewHeaders: Map<String,String>?, previewIsHls: bool, isLive: bool, sizes: Map<String,int>}` for the Grab page, from `yt-dlp -J --no-playlist` with the same `--cache-dir` as downloads (waits while yt-dlp updates). `durationMs` is null for live/upcoming videos, unknown lengths and posts with several videos. `previewUrl` = a low-resolution (ideally 240–480p H.264, progressive before HLS) stream for the preview player, opened with `previewHeaders`; null if there is none (e.g. audio only). `sizes` = rough bytes of the **whole** video as MP4 (picture + sound) per video quality (`max`, `best`, `1080`, `720`, `smallest`; a quality without an estimate is missing, empty for live videos and when nothing is known; `SizeEstimates` in `Clips.kt`): yt-dlp's filesize / filesize_approx, else bitrate × duration; HLS variants only when nothing else has a size (their bitrate is a peak, ~3× YouTube's real size); the format picked loosely like `Formats.args` (Max: highest resolution, then fps, H.264 before VP9 before the rest, SDR; the others: H.264 first up to their height; checked against yt-dlp's own choice on the two test videos, within 1 %). Dart scales it by a section's share of the length. `getWorkerInfo` sends no `sizes`. A newer `getInfo` call stops the running one, which then fails with code `cancelled`. The full `-J` JSON is kept for the download that follows (see "Info cache"). Errors: `PlatformException` whose code is an error code (see "Error codes") and whose message is yt-dlp's error line(s). |
-| `getWorkerInfo` | `{url: String}` | Same map as `getInfo`, for TikTok links only, from the `grabbit-api` Worker (see "TikTok via the Worker"); no yt-dlp. `previewUrl` = the smallest H.264 video (from `formats` or `videoOnly`; the preview needs no sound), `previewHeaders` = the Worker's download headers (User-Agent, Referer, Cookie). Errors: `unsupported` (not a TikTok link, or the Worker is turned off in this build), `worker_failed` (anything else). Dart (`PreferWorkerInfoSource`) then calls `getInfo`. |
+| `getWorkerInfo` | `{url: String}` | Same map as `getInfo`, for TikTok links only, from the `grabbit-api` Worker (see "TikTok via the Worker"); no yt-dlp. `previewUrl` = the smallest H.264 video (from `formats` or `videoOnly`; the preview needs no sound), `previewHeaders` = the Worker's download headers (User-Agent, Referer, Cookie). A **photo slideshow** (see "TikTok photo slideshows") answers like `getPostInfo`: `imageCount` = its pictures, `videoCount` 0, `durationMs`/`previewUrl` null, `sizes` empty, `title` = the caption or "Photos by @user"; the Grab page then shows picture formats. Errors: `unsupported` (not a TikTok link, or the Worker is turned off in this build), `worker_failed` (anything else). Dart (`PreferWorkerInfoSource`) then calls `getInfo`. |
 | `getPostInfo` | `{url: String}` | Same map as `getInfo`, for Instagram post links (`/p/`) only, from our own extractor (see "Instagram posts"), plus `imageCount: int`, `videoCount: int`. `durationMs`/`previewUrl` null, `sizes` empty. Errors: `unsupported` (not a post link, or nothing in it), `login_required`, `private`, `unavailable`, `network`, `unknown`. Dart (`PreferWorkerInfoSource`) uses it only when `imageCount > 0` and calls `getInfo` (yt-dlp) otherwise and on any error. The post is cached in memory for the download that follows. |
 | `cancelDownload` | `{taskId: String}` | `null` |
 | `shareFile` | `{path: String, mimeType: String}` | `null`; opens the system share sheet (FileProvider URI) |
@@ -103,7 +103,8 @@ host = the part before the first `/`, `?` or `#`, without user info (`…@`), po
 ## Defaults per kind (Settings)
 - Video defaults per **video kind**: `youtube`, `tiktok`, `instagram` (reels, video posts, and the videos-only fallback of
   `/p/` links), `other`. `instagram_post` and `instagram_reel` both use `instagram`: a `/p/` link is pictures or a video only
-  once it has been read. One picture format (`imageFormat`: jpg/png/webp) for Instagram posts with pictures. "Also save a copy"
+  once it has been read. One picture format (`imageFormat`: jpg/png/webp, Settings "Picture posts") for Instagram posts with pictures and
+  TikTok photo slideshows. "Also save a copy"
   stays one global switch.
 - Storage (Dart's `shared_preferences`, file `FlutterSharedPreferences`, keys with the plugin's `flutter.` prefix; Dart's
   `Store` is the only writer, the native side reads them, `DownloadSettings.forKind` in `Prefs.kt`):
@@ -161,6 +162,21 @@ path, 2026.12.12; Unlicense, credited in the code), with a desktop Chrome User-A
   HTML shell, no post data (datacenter IP; curl's TLS). On the phone, yt-dlp (also without TLS impersonation, so it skips step 3)
   reads posts from the post page; the extractor does the same as fallback.
 
+## TikTok photo slideshows
+- The app asks the Worker with `images=1` (`WorkerClient.resolve`); then a photo post answers `kind: "images"` with
+  `images` (pictures in order, `url` + `fallbackUrls` mirrors, `headers`, `width`/`height`) and `music` (the background
+  sound, MP3 or M4A, not used by the app yet), and empty `formats`/`videoOnly`/`audio` (server/README.md). Apps before
+  2.0.0-alpha.7 don't send `images=1` and keep getting `unsupported` (→ yt-dlp, as before). Videos carry `kind: "video"`.
+- Download (`DownloadService.downloadViaWorker` → `downloadTikTokPictures`): every full TikTok grab (any format) asks the
+  Worker first, so a photo post is found whatever the TikTok video default is; mp4/m4a then continue on the Worker video
+  path, webm/mp3 videos go to yt-dlp. A photo post → each picture from TikTok's CDN (`TikTok.isMediaHost`, the Worker's
+  headers, mirrors as fallbacks), saved in `imageFormat` exactly like Instagram pictures (`ImageConverter`; TikTok serves
+  JPEG), names `<title>_<id>_<n>.<ext>` (`TikTok.pictureFileName`). Progress, result (`filePaths`, one history entry with
+  `files`/`thumbnail` and `format` = the image format), Pictures/Grabbit copies, `shareFiles` and the "N items"
+  notification are the Instagram post pipeline (`downloadPostItems`). A section is ignored for photo posts (the Grab page
+  offers none). The Worker failing → yt-dlp as before; a picture download failing → reported (yt-dlp can't save pictures).
+- Timing line `tiktok-pictures items= format=`, task path `worker-pictures`.
+
 ## Formats
 - mp4: prefer H.264/AAC in MP4 (plays everywhere, WhatsApp-friendly); merge to mp4.
 - webm: best webm.
@@ -201,8 +217,8 @@ skip yt-dlp when possible:
 - Events: `fetching` while the Worker answers, `running` with progress/ETA during the download, then as usual
   (sections → `clipping`, gallery copy, history, notifications, share). File name like yt-dlp's: `Title_<id>.mp4`
   (ASCII, title ≤ 60 bytes, `TikTok.fileName`).
-- **Any** failure on this path (Worker error or non-2xx, network, parse, unsupported post such as a photo slideshow,
-  download, mux or audio extraction error) is silent: partial files are deleted, the task goes back to `fetching` and the
+- **Any** failure on this path (Worker error or non-2xx, network, parse, unsupported post,
+  download, mux or audio extraction error) is silent (photo slideshows: see "TikTok photo slideshows"): partial files are deleted, the task goes back to `fetching` and the
   normal yt-dlp download runs. Only cancel stops it. A section cut that fails is still `clip_failed`.
 
 ## Info cache
