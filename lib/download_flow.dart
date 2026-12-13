@@ -221,14 +221,16 @@ class DownloadFlow extends ChangeNotifier {
       case DownloadState.processing:
         return 'Processing…';
       case DownloadState.clipping:
-        return progress > 0 ? 'Cutting the section ${progress.round()}%' : 'Cutting the section…';
+        return progress > 0 ? 'Cutting… ${progress.round()}%' : 'Cutting…';
       case DownloadState.done:
         return 'Done';
       case DownloadState.running:
-        if (progress < 0) return 'Downloading…';
+        // A section: only that part is downloaded (natively, when possible).
+        final what = _clip != null ? 'Downloading section' : 'Downloading';
+        if (progress < 0) return '$what…';
         final pct = progress.round();
-        if (etaSeconds >= 0) return 'Downloading $pct% · ~${_eta(etaSeconds)} left';
-        return 'Downloading $pct%';
+        if (etaSeconds >= 0) return '$what $pct% · ~${_eta(etaSeconds)} left';
+        return '$what $pct%';
       default:
         return 'Starting…';
     }

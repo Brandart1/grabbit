@@ -109,12 +109,18 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(d.lastStart?['clipStartMs'], 42000);
       expect(d.lastStart?['clipEndMs'], 70000);
+      d.controller.add(const DownloadEvent(taskId: 't1', state: DownloadState.running, progress: -1));
+      await Future<void>.delayed(Duration.zero);
+      expect(flow.statusText, 'Downloading section…');
+      d.controller.add(const DownloadEvent(taskId: 't1', state: DownloadState.running, progress: 30, etaSeconds: 12));
+      await Future<void>.delayed(Duration.zero);
+      expect(flow.statusText, 'Downloading section 30% · ~12 s left');
       d.controller.add(const DownloadEvent(taskId: 't1', state: DownloadState.clipping, progress: 0));
       await Future<void>.delayed(Duration.zero);
-      expect(flow.statusText, 'Cutting the section…');
+      expect(flow.statusText, 'Cutting…');
       d.controller.add(const DownloadEvent(taskId: 't1', state: DownloadState.clipping, progress: 41.6));
       await Future<void>.delayed(Duration.zero);
-      expect(flow.statusText, 'Cutting the section 42%');
+      expect(flow.statusText, 'Cutting… 42%');
       d.controller.add(const DownloadEvent(
           taskId: 't1', state: DownloadState.done, filePath: '/d/x_0m42s-1m10s.mp4', mimeType: 'video/mp4'));
       final r = await done;
@@ -245,7 +251,7 @@ void main() {
       ]);
       d.controller.add(const DownloadEvent(taskId: 't1', state: DownloadState.clipping, progress: 50));
       await tester.pump();
-      expect(find.text('Cutting the section 50%'), findsOneWidget);
+      expect(find.text('Cutting… 50%'), findsOneWidget);
       d.controller.add(const DownloadEvent(
           taskId: 't1', state: DownloadState.done, filePath: '/d/cat_0m42s-2m05s.mp4', mimeType: 'video/mp4'));
       await tester.pumpAndSettle();
