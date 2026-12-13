@@ -60,10 +60,6 @@ class DownloadService : Service() {
         val clip: ClipRange?,
         /** Pictures of an Instagram post: jpg | png | webp. */
         val imageFormat: String = "jpg",
-        /** A "smaller copy" job instead of a download: the finished video to re-encode. */
-        val export: File? = null,
-        /** Target size of the smaller copy in bytes. */
-        val exportTarget: Long = SmallCopy.DEFAULT_TARGET_BYTES,
     ) {
         /** The activity whose Flutter UI started this download, while it exists. */
         val owner = WeakReference(owner)
@@ -93,10 +89,6 @@ class DownloadService : Service() {
          * yt-dlp); reported instead of yt-dlp's error when yt-dlp fails too.
          */
         @Volatile var instagramError: Instagram.InstagramException? = null
-        /** Smaller copy fetched again: nothing fits the target, the copy will be about [expectedBytes]. */
-        @Volatile var overTarget = false
-        @Volatile var expectedBytes = 0L
-
     }
 
     companion object {
@@ -136,25 +128,6 @@ class DownloadService : Service() {
                 UUID.randomUUID().toString(), url, format, quality, keepCopy, owner, clip,
                 DownloadSettings.imageFormatOf(imageFormat),
             )
-            return register(context, task)
-        }
-
-        /**
-         * Main thread. "Share a smaller copy" of the finished video [source] (see [SmallCopy]):
-         * runs like a download (events, cancel, owner/notified), but writes no history.
-         */
-        fun startSmallCopy(
-            context: Context,
-            source: File,
-            title: String?,
-            targetBytes: Long = SmallCopy.DEFAULT_TARGET_BYTES,
-            owner: GrabbitActivity? = null,
-        ): String {
-            val task = Task(
-                UUID.randomUUID().toString(), "", "mp4", "best", false, owner, null,
-                export = source, exportTarget = targetBytes,
-            )
-            task.title = title
             return register(context, task)
         }
 
@@ -198,11 +171,10 @@ class DownloadService : Service() {
             if (entries.isEmpty()) persist()
         }
 
-        /** Writes the waiting and running downloads (not smaller copies) to [QueueStore]. */
+        /** Writes the waiting and running downloads to [QueueStore]. */
         private fun persist() {
             val context = appContext ?: return
             val entries = synchronized(order) { order.toList() }.mapNotNull { tasks[it] }
-                .filter { it.export == null }
                 .map { DownloadQueue.Entry(it.id, it.url, it.format, it.quality, it.keepCopy, it.imageFormat, it.clip) }
             runCatching { QueueStore.save(context, entries) }.onFailure { Log.w(TAG, "could not save the queue", it) }
         }
@@ -256,7 +228,6 @@ class DownloadService : Service() {
             ProgressBus.emit(
                 mapOf(
                     "taskId" to task.id,
-                    "job" to if (task.export != null) "smallCopy" else "download",
                     "url" to task.url.ifEmpty { null },
                     "state" to state,
                     // Queued behind MAX_PARALLEL earlier tasks (the pool is FIFO), so it
@@ -274,8 +245,6 @@ class DownloadService : Service() {
                     "notified" to notified,
                     "errorCode" to errorCode,
                     "errorMessage" to errorMessage,
-                    "overTarget" to task.overTarget,
-                    "expectedBytes" to task.expectedBytes,
                 )
             )
         }
@@ -389,7 +358,6 @@ class DownloadService : Service() {
             main.post { onTaskEnded() }
             return
         }
-        if (task.export != null) return runSmallCopy(task, task.export)
         val started = Timing.now()
         val dir = File(Storage.downloadsDir(this), task.id)
         val meta = File(Storage.metaDir(this), task.id)
@@ -540,267 +508,6 @@ class DownloadService : Service() {
             // emptiness check and stopSelf().
             main.post { onTaskEnded() }
         }
-    }
-
-    /**
-     * A "smaller copy" job: [source] re-encoded by [SmallCopyMaker] after [SmallCopy.plan]
-     * into `<name>_small.mp4` next to it (kept; made again only when missing or older
-     * than the source). A source that already fits is handed back as is. State
-     * `converting` with progress 0..100; result like a download's `done` (no history,
-     * no gallery copy); error code `export_failed` or `file_missing`.
-     */
-    private fun runSmallCopy(task: Task, source: File) {
-        val started = Timing.now()
-        var how = "none"
-        val out = SmallCopy.outputFor(source)
-        val part = File(source.parentFile, "${out.nameWithoutExtension}.part.mp4")
-        try {
-            if (task.cancelled) throw SmallCopyMaker.CancelledException()
-            if (!source.isFile || !Storage.isInDownloads(this, source)) {
-                throw java.io.FileNotFoundException("The video is no longer on this phone")
-            }
-            task.state = "converting"
-            task.progress = -1.0
-            task.eta = -1
-            emit(task, force = true)
-            updateNotification(force = true)
-            val result = if (SmallCopy.isCached(source, out)) {
-                how = "cached"
-                out
-            } else {
-                val probe = SmallCopy.probe(source)
-                val plan = SmallCopy.plan(probe, task.exportTarget)
-                // The link of the original (History), to fetch a version that fits instead.
-                val entry = runCatching { HistoryStore.find(this, source.absolutePath) }.getOrNull()
-                val link = entry?.optString("url")?.takeIf { SmallCopy.canRedownload(it) }
-                val fetched = if (plan.reencode && link != null) {
-                    redownloadSmall(task, link, entry?.let(HistoryJson::clipOf), probe.durationMs, probe.shortSide, part)
-                } else null
-                if (!plan.reencode) {
-                    how = "original"
-                    source
-                } else if (fetched != null) {
-                    how = "redownload $fetched"
-                    out.delete()
-                    if (!part.renameTo(out)) throw SmallCopyMaker.FailedException("Couldn't move the copy")
-                    out
-                } else {
-                    how = "transformer short=${plan.shortSide} videoBps=${plan.videoBps}"
-                    task.state = "converting"
-                    task.progress = 0.0
-                    emit(task, force = true)
-                    SmallCopyMaker.make(this, source, part, plan, { task.cancelled }) { p ->
-                        synchronized(task) {
-                            task.progress = p.toDouble()
-                            emit(task)
-                            updateNotification()
-                        }
-                    }
-                    if (task.cancelled) throw SmallCopyMaker.CancelledException()
-                    out.delete()
-                    if (!part.renameTo(out)) throw SmallCopyMaker.FailedException("Couldn't move the copy")
-                    out
-                }
-            }
-            task.state = "done"
-            task.progress = 100.0
-            task.eta = 0
-            finishTask(task)
-            val mimes = listOf("video/mp4")
-            val presented = task.owner.get()?.canPresent(task.id) == true
-            emit(task, force = true, filePath = result.absolutePath, mimeType = mimes[0],
-                files = listOf(result), mimeTypes = mimes, notified = !presented)
-            if (!presented) {
-                notifyDone(task, listOf(result), mimes, false, finishedText = "Smaller copy ready")
-                tellOwner(task)
-            }
-        } catch (e: Throwable) {
-            part.delete()
-            if (task.cancelled || e is SmallCopyMaker.CancelledException) {
-                reportCancelled(task)
-            } else {
-                Log.e(TAG, "smaller copy failed", e)
-                task.state = "error"
-                finishTask(task)
-                val presented = task.owner.get()?.canPresent(task.id) == true
-                val code = if (e is java.io.FileNotFoundException) "file_missing" else "export_failed"
-                emit(task, force = true, notified = !presented, errorCode = code,
-                    errorMessage = e.message ?: e.javaClass.simpleName)
-                if (!presented) {
-                    notifyFailed(task, "Couldn't make a smaller copy")
-                    tellOwner(task)
-                }
-            }
-        } finally {
-            Timing.log("small-copy", started, "state=${task.state} how=$how bytes=${out.takeIf { it.isFile }?.length() ?: 0}")
-            finishTask(task)
-            main.post { onTaskEnded() }
-        }
-    }
-
-    /**
-     * A smaller copy fetched again from [url] instead of re-encoding the original: the
-     * best H.264/AAC version that fits the target ([SmallCopy.pickFormats] from yt-dlp's
-     * info, [SmallCopy.pickTikTok] from the Worker), for a section ([clip]) only that
-     * part (own HLS section path, else yt-dlp's section download + copy cut, TikTok: the
-     * file + copy cut), cut at the same range as the original. Writes [part] and returns
-     * a label for the timing log; null after cleaning up on any failure (the caller then
-     * re-encodes). Throws [SmallCopyMaker.CancelledException] on cancel.
-     */
-    private fun redownloadSmall(task: Task, url: String, clip: ClipRange?, sourceMs: Long, sourceSide: Int, part: File): String? {
-        val dir = File(Storage.downloadsDir(this), "small-${task.id}")
-        val meta = File(Storage.metaDir(this), task.id)
-        val t = Timing.now()
-        try {
-            dir.mkdirs()
-            meta.mkdirs()
-            task.state = "fetching"
-            task.progress = -1.0
-            task.eta = -1
-            emit(task, force = true)
-            updateNotification(force = true)
-            val (file, label) = if (TikTok.isTikTok(url)) smallFromTikTok(task, url, clip, sourceMs, sourceSide, dir)
-            else smallFromYtdlp(task, url, clip, sourceMs, sourceSide, dir, meta)
-            if (task.cancelled) throw SmallCopyMaker.CancelledException()
-            part.delete()
-            if (!file.renameTo(part)) {
-                file.copyTo(part, overwrite = true)
-                file.delete()
-            }
-            Timing.log("small-copy-redownload", t, "$label fits=${!task.overTarget} bytes=${part.length()}")
-            return label
-        } catch (e: Throwable) {
-            if (task.cancelled || e is YoutubeDL.CanceledException || e is InterruptedException ||
-                e is SmallCopyMaker.CancelledException || e is Clipper.CancelledException
-            ) throw SmallCopyMaker.CancelledException()
-            // Only the type: messages may hold a link.
-            Log.w(TAG, "smaller copy: fetching a smaller version failed (${e.javaClass.simpleName}), re-encoding")
-            Timing.log("small-copy-redownload-failed", t, "reason=${e.javaClass.simpleName}")
-            part.delete()
-            task.overTarget = false
-            task.expectedBytes = 0
-            return null
-        } finally {
-            task.calls.clear()
-            dir.deleteRecursively()
-            meta.deleteRecursively()
-        }
-    }
-
-    /** Tells the UI when even the chosen (smallest sensible) version is bigger than the target. */
-    private fun announceSmall(task: Task, fits: Boolean, bytes: Long) {
-        task.overTarget = !fits
-        task.expectedBytes = bytes.coerceAtLeast(0)
-        emit(task, force = true)
-    }
-
-    private fun smallFromYtdlp(
-        task: Task, url: String, clip: ClipRange?, sourceMs: Long, sourceSide: Int, dir: File, meta: File,
-    ): Pair<File, String> {
-        Ytdl.ensureInit(this)
-        if (task.cancelled) throw SmallCopyMaker.CancelledException()
-        var info: File? = InfoCache.fresh(Storage.infoCacheDir(this), url) ?: fetchInfo(task, url)
-            ?: throw IOException("no video info")
-        val json = info!!.readText()
-        val (formats, duration) = SmallCopy.formatsOf(json)
-        val whole = if (duration > 0) duration else sourceMs / 1000.0
-        val seconds = clip?.let { it.durationMs / 1000.0 } ?: whole
-        val hlsPick = if (clip != null && HlsSection.hasHls(json)) {
-            SmallCopy.pickFormats(formats, seconds, whole, task.exportTarget, hlsOnly = true, maxShortSide = sourceSide)
-        } else null
-        val pick = hlsPick ?: SmallCopy.pickFormats(formats, seconds, whole, task.exportTarget, hlsOnly = false, maxShortSide = sourceSide)
-            ?: throw Hls.Unsupported("no H.264/AAC version")
-        announceSmall(task, pick.fits, pick.estimatedBytes)
-        val label = "formats=${pick.formatIds.replace(Regex("[^\\w+.-]"), "")} short=${pick.shortSide}"
-
-        if (clip != null && hlsPick != null) {
-            // Only the section, through the own HLS path; it comes out cut.
-            val plan = HlsSection.plan(json, pick.formatIds, audioOnly = false)
-            task.state = "running"
-            task.progress = 0.0
-            emit(task, force = true)
-            val percent = MonotonicPercent()
-            val eta = EtaEstimator()
-            val outcome = HlsSection.download(
-                plan, clip, Sections.window(clip), dir, task.calls, { task.cancelled },
-                onPhase = { setClipping(task) },
-                onCutProgress = { pct -> synchronized(task) { task.progress = pct.toDouble(); emit(task); updateNotification() } },
-            ) { done, total ->
-                synchronized(task) {
-                    if (task.state != "running") return@synchronized
-                    task.progress = percent.update(done, total)
-                    task.eta = eta.update(SystemClock.elapsedRealtime(), done, total)
-                    emit(task)
-                    updateNotification()
-                }
-            }
-            return outcome.file to "$label hls"
-        }
-
-        val titleFile = File(meta, "title.txt")
-        val pathFile = File(meta, "path.txt")
-        val window = clip?.let { Sections.window(it) }
-        val select = listOf("-f", pick.formatIds, "--merge-output-format", "mp4") +
-            if (window == null) listOf("--remux-video", "mp4") else emptyList()
-        var attempt = 0
-        while (true) {
-            try {
-                download(task, dir, titleFile, pathFile, mkvFallback = false, window = window, info = info,
-                    url = url, formatOverride = select)
-                break
-            } catch (e: Throwable) {
-                if (task.cancelled || e is YoutubeDL.CanceledException || e is InterruptedException) throw e
-                // Stale stream links in the cached info: once more, extracting the link again.
-                if (attempt++ > 0 || info == null) throw e
-                InfoCache.invalidate(Storage.infoCacheDir(this), url)
-                info = null
-                dir.listFiles()?.forEach { it.deleteRecursively() }
-                pathFile.delete()
-            }
-        }
-        if (task.cancelled) throw SmallCopyMaker.CancelledException()
-        val file = resolveOutput(dir, pathFile) ?: throw IOException("yt-dlp finished without an output file")
-        if (clip == null) return file to "$label full"
-        if (!Sections.isExact(file.extension, false)) throw IOException("section came as .${file.extension}")
-        val (cut, _) = cutSection(task, file, Sections.shift(clip, window!!), clip)
-        return cut to "$label ytdlp-section"
-    }
-
-    private fun smallFromTikTok(task: Task, url: String, clip: ClipRange?, sourceMs: Long, sourceSide: Int, dir: File): Pair<File, String> {
-        if (!WorkerClient.enabled) throw IOException("Worker off")
-        val track: (okhttp3.Call?) -> Unit = { c ->
-            if (c != null) {
-                task.calls.add(c)
-                if (task.cancelled) c.cancel()
-            } else task.calls.clear()
-        }
-        val video = WorkerClient.resolve(url, track)
-        if (video.isPhotoPost) throw IOException("photo post")
-        val whole = video.durationSec?.takeIf { it > 0 }?.toDouble() ?: (sourceMs / 1000.0)
-        val seconds = clip?.let { it.durationMs / 1000.0 } ?: whole
-        val (f, fits) = SmallCopy.pickTikTok(video.formats, seconds, whole, task.exportTarget, sourceSide)
-            ?: throw IOException("no MP4 with sound")
-        val ratio = if (whole > 0) (seconds / whole).coerceAtMost(1.0) else 1.0
-        announceSmall(task, fits, (f.size * ratio).toLong())
-        val mp4 = File(dir, TikTok.fileName(video.title, video.id, "mp4"))
-        task.state = "running"
-        task.progress = 0.0
-        emit(task, force = true)
-        updateNotification(force = true)
-        val progress = TikTok.Progress(listOf(f.size), System.nanoTime())
-        WorkerClient.downloadAll(listOf(f to mp4), task.calls, { task.cancelled }) { i, done, total ->
-            val (pct, eta) = progress.update(i, done, total, System.nanoTime())
-            synchronized(task) {
-                task.progress = pct
-                task.eta = eta
-                emit(task)
-                updateNotification()
-            }
-        }
-        if (task.cancelled) throw SmallCopyMaker.CancelledException()
-        val label = "tiktok short=${f.shortSide}"
-        if (clip == null) return mp4 to label
-        return cutSection(task, mp4, clip, clip).first to "$label cut"
     }
 
     /** The yt-dlp path (with the mkv and update retries). Returns the downloaded file. */
@@ -1336,11 +1043,8 @@ class DownloadService : Service() {
     private fun download(
         task: Task, dir: File, titleFile: File, pathFile: File, mkvFallback: Boolean,
         window: ClipRange? = null, info: File? = null,
-        url: String = task.url,
-        /** Own `-f …` (and merge) arguments instead of the task's format/quality ([redownloadSmall]). */
-        formatOverride: List<String>? = null,
     ) {
-        val request = YoutubeDLRequest(url)
+        val request = YoutubeDLRequest(task.url)
         synchronized(task) {
             task.full = null
             task.fullEta = YtdlpProgress.etaEstimator()
@@ -1369,9 +1073,8 @@ class DownloadService : Service() {
                 "--print-to-file", "before_dl:%(title)s", titleFile.absolutePath,
                 "--print-to-file", "after_move:%(filepath)s", pathFile.absolutePath,
             ) + if (window != null) {
-                formatOverride?.plus(listOf("--download-sections", Sections.spec(window)))
-                    ?: Formats.sectionArgs(task.format, task.quality, window)
-            } else (formatOverride ?: Formats.args(task.format, task.quality, mkvFallback, forSection = task.clip != null)) + listOf(
+                Formats.sectionArgs(task.format, task.quality, window)
+            } else Formats.args(task.format, task.quality, mkvFallback, forSection = task.clip != null) + listOf(
                 // Raw byte counts and the sizes of all requested formats: progress and
                 // ETA over the whole download ([YtdlpProgress]), not per file.
                 "--newline",
@@ -1547,7 +1250,6 @@ class DownloadService : Service() {
         "queued" -> "Waiting…"
         "fetching" -> "Getting video info…"
         "processing" -> "Processing…"
-        "converting" -> if (task.progress > 0) "Making a smaller copy… ${task.progress.toInt()} %" else "Making a smaller copy…"
         "clipping" -> if (task.progress > 0) "Cutting… ${task.progress.toInt()} %" else "Cutting…"
         else -> {
             val what = if (task.clip != null) "Downloading section" else "Downloading"
@@ -1578,7 +1280,7 @@ class DownloadService : Service() {
                 .setProgress(0, 0, true).build()
         }
         val status = statusOf(task)
-        val indeterminate = task.state !in setOf("running", "clipping", "converting") || task.progress < 0
+        val indeterminate = task.state !in setOf("running", "clipping") || task.progress < 0
         builder.setProgress(100, task.progress.toInt().coerceIn(0, 100), indeterminate)
         if (all.size == 1) {
             val cancelIntent = PendingIntent.getService(
@@ -1627,7 +1329,7 @@ class DownloadService : Service() {
      * FileProvider uri.
      */
     private fun notifyDone(
-        task: Task, files: List<File>, mimes: List<String>, copyFailed: Boolean, finishedText: String? = null,
+        task: Task, files: List<File>, mimes: List<String>, copyFailed: Boolean,
     ) {
         runCatching {
             val code = task.id.hashCode()
@@ -1641,8 +1343,7 @@ class DownloadService : Service() {
                     openAppIntent()
                 }
             val share = PendingIntent.getActivity(this, code, chooser, pendingFlags())
-            val finished = finishedText
-                ?: if (files.size > 1) "Download finished · ${files.size} items" else "Download finished"
+            val finished = if (files.size > 1) "Download finished · ${files.size} items" else "Download finished"
             val text =
                 if (copyFailed) "$finished. Couldn't save a copy to your gallery."
                 else finished
@@ -1654,16 +1355,6 @@ class DownloadService : Service() {
                 .setAutoCancel(true)
                 .setContentIntent(open)
                 .addAction(android.R.drawable.ic_menu_share, "Share", share)
-                .apply {
-                    // A finished video: "Smaller copy" opens the app, which makes it and shares it.
-                    if (finishedText == null && files.size == 1 && mimes[0].startsWith("video/")) {
-                        addAction(android.R.drawable.ic_menu_share, "Share smaller", PendingIntent.getActivity(
-                            this@DownloadService, code + 1,
-                            MainActivity.smallCopyIntent(this@DownloadService, files[0], task.title),
-                            pendingFlags(),
-                        ))
-                    }
-                }
                 .build()
             notificationManager.notify(code, notification)
         }.onFailure { Log.e(TAG, "result notification failed", it) }

@@ -57,7 +57,7 @@ object DownloadQueue {
     /**
      * The grouped progress notification's title: "2 downloading, 3 waiting",
      * "1 downloading", "3 waiting" (none running yet). [working] counts every task that
-     * is not waiting (also a smaller copy being made).
+     * is not waiting.
      */
     fun summary(working: Int, waiting: Int): String = listOfNotNull(
         if (working > 0) "$working downloading" else null,

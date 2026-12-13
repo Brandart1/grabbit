@@ -132,8 +132,26 @@ object Storage {
         return file.canonicalPath.startsWith(root)
     }
 
+    /**
+     * Files of the removed "Share a smaller copy" feature (alpha.7/alpha.8): the cached
+     * `<name>_small.mp4`, its `.part.mp4`, and the `small-<id>` working folders. Deleted
+     * by [deleteOldDownloads] so they don't linger.
+     */
+    fun deleteLegacySmallCopies(downloads: File) {
+        downloads.listFiles()?.forEach { entry ->
+            if (entry.isDirectory && entry.name.startsWith("small-")) {
+                entry.deleteRecursively()
+            } else if (entry.isDirectory) {
+                entry.listFiles()?.forEach { f ->
+                    if (f.isFile && (f.name.endsWith("_small.mp4") || f.name.endsWith("_small.part.mp4"))) f.delete()
+                }
+            }
+        }
+    }
+
     fun deleteOldDownloads(context: Context) {
         val cutoff = System.currentTimeMillis() - MAX_AGE_MS
+        deleteLegacySmallCopies(downloadsDir(context))
         downloadsDir(context).listFiles()?.forEach { entry ->
             if (DownloadService.isActive(entry.name)) return@forEach
             val newest = entry.walkTopDown().maxOfOrNull { it.lastModified() } ?: 0L
