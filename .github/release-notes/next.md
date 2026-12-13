@@ -1,4 +1,1 @@
 ## New in this release
-- **Instagram picture posts work again without a login:** Grabbit now opens the post in a hidden, built-in browser view (the phone's own Chrome engine) and reads the pictures and videos from it. Nothing from Instagram is kept afterwards (its cookies and cache are cleared). If this doesn't work, the old way is still tried.
-- **"Share a smaller copy" is much faster for YouTube, TikTok and Instagram videos:** instead of re-encoding the saved file, Grabbit downloads a version that fits about 100 MB (H.264 MP4, up to 1080p; for a section only that part, cut at the same place). Very long videos get a 360p copy, and Grabbit tells you when it will be larger than 100 MB. Other videos are still re-encoded as before.
-- **History shows the quality:** new entries say what the file really is, e.g. "MP4 · 2160p VP9 · Max" or "MP4 · 1080p H.264 · Best", or "M4A · 128 kbps" for audio.
