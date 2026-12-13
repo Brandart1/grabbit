@@ -73,20 +73,24 @@ async function expandShortLink(u) {
   throw new ApiError("unsupported", "Too many redirects");
 }
 
-export async function resolve(raw) {
+/**
+ * [images]: the client can save photo posts (app 2.0.0-alpha.7+ sends `images=1`). Without it a
+ * photo post stays `unsupported`, as older apps expect.
+ */
+export async function resolve(raw, { images = false } = {}) {
   let u = parseInputUrl(raw);
   let cookie = "";
   if (isShortLink(u)) ({ url: u, cookie } = await expandShortLink(u));
   const post = postFromPath(u.pathname);
   if (!post) throw new ApiError("unsupported", "Not a link to a TikTok video");
-  if (post.kind === "photo") throw new ApiError("unsupported", "Photo posts are not supported");
+  if (post.kind === "photo" && !images) throw new ApiError("unsupported", "Photo posts are not supported");
 
   const page = await upstream(videoPageUrl(post.id), cookie, "follow");
   cookie = cookieHeader(setCookies(page), cookie);
   if (page.status === 404) throw new ApiError("unavailable", "Video not found");
   if (page.status !== 200) throw new ApiError("upstream_blocked", `TikTok answered HTTP ${page.status}`);
   const item = itemFromPage(await page.text());
-  return resultFromItem(item, downloadHeaders(cookie));
+  return resultFromItem(item, downloadHeaders(cookie), { images });
 }
 
 export default {
@@ -104,7 +108,7 @@ export default {
     }
 
     try {
-      return json(await resolve(url.searchParams.get("url")));
+      return json(await resolve(url.searchParams.get("url"), { images: url.searchParams.get("images") === "1" }));
     } catch (e) {
       if (e instanceof ApiError) return fail(e.code, e.message);
       return fail("upstream_blocked", "Unexpected answer from TikTok");

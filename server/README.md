@@ -12,6 +12,9 @@ Live: `https://grabbit-api.brandart1.workers.dev`
 `GET /v1/resolve?url=<TikTok link>` with header `X-Grabbit-Client: <app version>`
 (not a secret, the APK is public; requests without it get a bare 404).
 
+Optional query parameter `images=1`: the app can save photo posts (app 2.0.0-alpha.7 and later
+send it). Without it photo posts stay `unsupported` (422), which is what older apps expect.
+
 Accepted links: `www.tiktok.com/@user/video/<id>`, `m.tiktok.com/v/<id>.html`,
 `/embed/v2/<id>`, and short links `vm.tiktok.com/…`, `vt.tiktok.com/…`,
 `www.tiktok.com/t/…` (followed hop by hop; every hop must stay on `*.tiktok.com`).
@@ -19,7 +22,7 @@ Accepted links: `www.tiktok.com/@user/video/<id>`, `m.tiktok.com/v/<id>.html`,
 200:
 ```json
 {
-  "platform": "tiktok", "id": "7…", "title": "…", "duration": 10,
+  "platform": "tiktok", "kind": "video", "id": "7…", "title": "…", "duration": 10,
   "thumbnail": "https://…", "uploader": "user",
   "formats": [
     { "url": "https://v16-webapp-prime.tiktok.com/…", "fallbackUrls": ["…"],
@@ -45,6 +48,25 @@ Accepted links: `www.tiktok.com/@user/video/<id>`, `m.tiktok.com/v/<id>.html`,
   `videoOnly` gear with its audio (no re-encode).
 - Each list is sorted best first: formats and videoOnly by height, then bitrate; audio by bitrate. The same
   headers work for every URL.
+Photo posts (slideshows), only with `images=1`:
+```json
+{
+  "platform": "tiktok", "kind": "images", "id": "7…", "title": "…", "duration": 16,
+  "thumbnail": "https://…", "uploader": "user",
+  "formats": [], "videoOnly": [], "audio": [],
+  "images": [
+    { "url": "https://p16-common-sign.tiktokcdn-eu.com/…~tplv-photomode-image.jpeg?…", "fallbackUrls": ["…"],
+      "headers": { … }, "width": 1440, "height": 2470 }
+  ],
+  "music": { "url": "https://v45.tiktokcdn-eu.com/…", "headers": { … }, "duration": 16, "title": "original sound - …", "ext": "mp3" }
+}
+```
+- `images`: `itemStruct.imagePost.images` in order (duplicates and non-https URLs dropped); per picture the
+  largest URL set (TikTok currently sends one per picture, `imageURL.urlList` = mirrors of the same JPEG).
+- `music`: the background sound (`itemStruct.music.playUrl`, MP3), or null; `duration` is the sound's length.
+- `formats`/`videoOnly`/`audio` are empty arrays, so a client that only reads videos finds nothing and falls back.
+- Checked live 2026-12-13: pictures and sound download with and without the headers.
+
 The play URLs expire after some hours and need the returned headers (Cookie included), else TikTok answers 403.
 
 Errors: `{ "error": code, "message": "…" }`
@@ -54,7 +76,7 @@ Errors: `{ "error": code, "message": "…" }`
 | `bad_url` | 400 | not a valid TikTok link |
 | `private` | 403 | private video |
 | `unavailable` | 404 | deleted, unknown id, expired short link |
-| `unsupported` | 422 | photo/slideshow post, profile link, no video |
+| `unsupported` | 422 | photo/slideshow post (without `images=1`), profile link, no video |
 | `rate_limited` | 429 | more than 30 requests/minute from one IP (`Retry-After: 60`) |
 | `upstream_blocked` | 502 | TikTok unreachable, captcha, or a page without the data |
 

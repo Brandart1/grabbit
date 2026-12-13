@@ -172,8 +172,11 @@ const bigFirst = (a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0)
  * - `audio`: the sound for them (fragmented MP4 with AAC), `id` matches `audioId`.
  * Each list is best first. Throws ApiError("unsupported") for photo posts and posts without a video.
  */
-export function resultFromItem(item, headers) {
-  if (item.imagePost) throw new ApiError("unsupported", "Photo posts are not supported");
+export function resultFromItem(item, headers, { images = false } = {}) {
+  if (item.imagePost) {
+    if (!images) throw new ApiError("unsupported", "Photo posts are not supported");
+    return imagesFromItem(item, headers);
+  }
   const v = item.video || {};
   const formats = [];
   const videoOnly = [];
@@ -235,6 +238,7 @@ export function resultFromItem(item, headers) {
   const author = item.author || {};
   return {
     platform: "tiktok",
+    kind: "video",
     id: String(item.id),
     title: String(item.desc || "").trim() || null,
     duration: toInt(v.duration),
@@ -243,6 +247,69 @@ export function resultFromItem(item, headers) {
     formats,
     videoOnly,
     audio,
+  };
+}
+
+/** Pixels of an image entry (0 when unknown). */
+const pixelsOf = (i) => (toInt(i.imageWidth) || 0) * (toInt(i.imageHeight) || 0);
+
+/**
+ * One picture of a photo post: the largest of its URL sets (TikTok sends one, `imageURL`;
+ * `urlList` holds mirrors of the same file), as `{ url, fallbackUrls, headers, width, height }`.
+ */
+function imageEntry(img, headers) {
+  const candidates = [img, ...(Array.isArray(img.alternatives) ? img.alternatives : [])];
+  let best = null;
+  for (const c of candidates) {
+    const urls = httpsUrls(c.imageURL?.urlList ?? c.urlList);
+    if (!urls.length) continue;
+    if (!best || pixelsOf(c) > pixelsOf(best.src)) best = { src: c, urls };
+  }
+  if (!best) return null;
+  return {
+    url: best.urls[0],
+    fallbackUrls: best.urls.slice(1),
+    headers,
+    width: toInt(best.src.imageWidth),
+    height: toInt(best.src.imageHeight),
+  };
+}
+
+/**
+ * A photo post (slideshow): `kind: "images"`, the pictures in order and the background
+ * sound (`music`, usually MP3) if there is one. `formats`/`videoOnly`/`audio` stay empty
+ * arrays, so an app that only knows videos finds nothing to download and falls back.
+ */
+export function imagesFromItem(item, headers) {
+  const list = Array.isArray(item.imagePost?.images) ? item.imagePost.images : [];
+  const seen = new Set();
+  const pictures = [];
+  for (const img of list) {
+    const e = img && imageEntry(img, headers);
+    if (!e || seen.has(e.url)) continue;
+    seen.add(e.url);
+    pictures.push(e);
+  }
+  if (!pictures.length) throw new ApiError("unsupported", "This photo post has no pictures");
+  const m = item.music || {};
+  const playUrl = httpsUrls(m.playUrl)[0];
+  const author = item.author || {};
+  const cover = item.imagePost?.cover?.imageURL?.urlList;
+  return {
+    platform: "tiktok",
+    kind: "images",
+    id: String(item.id),
+    title: String(item.desc || item.imagePost?.title || "").trim() || null,
+    duration: toInt(m.duration),
+    thumbnail: httpsUrls(cover)[0] || httpsUrls(item.video?.cover)[0] || pictures[0].url,
+    uploader: author.uniqueId || author.nickname || null,
+    formats: [],
+    videoOnly: [],
+    audio: [],
+    images: pictures,
+    music: playUrl
+      ? { url: playUrl, headers, duration: toInt(m.duration), title: String(m.title || "").trim() || null, ext: "mp3" }
+      : null,
   };
 }
 

@@ -111,6 +111,7 @@ test("error cases", () => {
   assert.equal(code(() => itemFromPage(page({ statusCode: 0, itemInfo: {} }))), "unavailable");
   const photo = { id: "2", imagePost: { images: [] }, video: {} };
   assert.equal(code(() => resultFromItem(photo, {})), "unsupported");
+  assert.equal(code(() => resultFromItem(photo, {}, { images: true })), "unsupported");
   assert.equal(code(() => resultFromItem({ id: "3", video: {} }, {})), "unsupported");
 });
 
@@ -178,4 +179,47 @@ test("format from VideoExtra when Format is missing; bad VideoExtra is ignored",
   const r = resultFromItem(item, downloadHeaders(""));
   assert.equal(r.formats.length, 1);
   assert.equal(r.videoOnly.length, 3);
+});
+
+const photoFixture = readFileSync(new URL("./fixtures/photo.html", import.meta.url), "utf8");
+
+test("photo post: pictures in order, de-duplicated, https only; sound as music", () => {
+  const item = itemFromPage(photoFixture);
+  assert.equal(code(() => resultFromItem(item, {})), "unsupported");
+  const h = downloadHeaders("tt_chain_token=x");
+  const r = resultFromItem(item, h, { images: true });
+  assert.equal(r.kind, "images");
+  assert.equal(r.id, "7000000000000000002");
+  assert.equal(r.title, "Three made-up pictures #test");
+  assert.equal(r.uploader, "someone");
+  assert.equal(r.duration, 16);
+  assert.deepEqual(r.formats, []);
+  assert.deepEqual(r.videoOnly, []);
+  assert.deepEqual(r.audio, []);
+  assert.deepEqual(r.images.map((i) => [i.width, i.height]), [[1290, 824], [1440, 2470], [1080, 1080]]);
+  assert.ok(r.images[1].url.includes("/bbb~"));
+  assert.equal(r.images[1].fallbackUrls.length, 1);
+  assert.equal(r.images[0].headers, h);
+  assert.ok(r.thumbnail.includes("/aaa~"));
+  assert.equal(r.music.ext, "mp3");
+  assert.ok(r.music.url.startsWith("https://v45."));
+  assert.equal(r.music.title, "original sound - someone");
+});
+
+test("photo post: the largest alternative wins; no sound → music null", () => {
+  const item = {
+    id: "9", desc: "", imagePost: { images: [{
+      imageURL: { urlList: ["https://p16.tiktokcdn.com/small.jpeg"] }, imageWidth: 540, imageHeight: 960,
+      alternatives: [{ urlList: ["https://p16.tiktokcdn.com/big.jpeg"], imageWidth: 1080, imageHeight: 1920 }],
+    }] }, music: {},
+  };
+  const r = resultFromItem(item, {}, { images: true });
+  assert.equal(r.images[0].url, "https://p16.tiktokcdn.com/big.jpeg");
+  assert.equal(r.music, null);
+  assert.equal(r.title, null);
+  assert.equal(r.thumbnail, "https://p16.tiktokcdn.com/big.jpeg");
+});
+
+test("videos carry kind video", () => {
+  assert.equal(resultFromItem(itemFromPage(fixture), {}).kind, "video");
 });
