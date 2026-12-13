@@ -15,7 +15,7 @@ Both sides must match this file. Change it together with the code.
 |---|---|---|
 | `getShareTask` | – | `null` when not a share launch, else `{url: String?, taskId: String?, event: Map?}`: `url` = the link found in the shared text (null → Dart shows "couldn't find a link"); `taskId` = the download the native side already started for it (null → Dart starts one with `startDownload`); `event` = that task's newest progress event (same map as on the EventChannel; it may already be `done`/`error`). Dart must listen to the EventChannel **before** calling this, so nothing is missed in between. |
 | `startDownload` | `{url: String, format: "mp4"\|"webm"\|"m4a"\|"mp3", quality: "max"\|"best"\|"1080"\|"720"\|"smallest", keepCopy: bool, clipStartMs: int?, clipEndMs: int?}` | `String` taskId. Download runs in a foreground service. The calling activity becomes the task's owner (see "Who presents the result"). `clipStartMs`/`clipEndMs` (both or neither; start ≥ 0, end − start ≥ 1000) = keep only that section, see "Sections"; else `PlatformException(code: "bad_args")`. The share pop-up never sends them. |
-| `getInfo` | `{url: String}` | `{title: String?, durationMs: int?, thumbnailUrl: String?, previewUrl: String?, previewHeaders: Map<String,String>?, previewIsHls: bool, isLive: bool}` for the Grab page, from `yt-dlp -J --no-playlist` with the same `--cache-dir` as downloads (waits while yt-dlp updates). `durationMs` is null for live/upcoming videos, unknown lengths and posts with several videos. `previewUrl` = a low-resolution (ideally 240–480p H.264, progressive before HLS) stream for the preview player, opened with `previewHeaders`; null if there is none (e.g. audio only). A newer `getInfo` call stops the running one, which then fails with code `cancelled`. Errors: `PlatformException` whose code is an error code (see "Error codes") and whose message is yt-dlp's error line(s). |
+| `getInfo` | `{url: String}` | `{title: String?, durationMs: int?, thumbnailUrl: String?, previewUrl: String?, previewHeaders: Map<String,String>?, previewIsHls: bool, isLive: bool}` for the Grab page, from `yt-dlp -J --no-playlist` with the same `--cache-dir` as downloads (waits while yt-dlp updates). `durationMs` is null for live/upcoming videos, unknown lengths and posts with several videos. `previewUrl` = a low-resolution (ideally 240–480p H.264, progressive before HLS) stream for the preview player, opened with `previewHeaders`; null if there is none (e.g. audio only). A newer `getInfo` call stops the running one, which then fails with code `cancelled`. The full `-J` JSON is kept for the download that follows (see "Info cache"). Errors: `PlatformException` whose code is an error code (see "Error codes") and whose message is yt-dlp's error line(s). |
 | `getWorkerInfo` | `{url: String}` | Same map as `getInfo`, for TikTok links only, from the `grabbit-api` Worker (see "TikTok via the Worker"); no yt-dlp. `previewUrl` = the smallest H.264 video (from `formats` or `videoOnly`; the preview needs no sound), `previewHeaders` = the Worker's download headers (User-Agent, Referer, Cookie). Errors: `unsupported` (not a TikTok link, or the Worker is turned off in this build), `worker_failed` (anything else). Dart (`PreferWorkerInfoSource`) then calls `getInfo`. |
 | `cancelDownload` | `{taskId: String}` | `null` |
 | `shareFile` | `{path: String, mimeType: String}` | `null`; opens the system share sheet (FileProvider URI) |
@@ -127,13 +127,43 @@ skip yt-dlp when possible:
   download, mux or audio extraction error) is silent: partial files are deleted, the task goes back to `fetching` and the
   normal yt-dlp download runs. Only cancel stops it. A section cut that fails is still `clip_failed`.
 
+## Info cache
+- `getInfo` writes yt-dlp's `-J` output to `cacheDir/info/<sha-256 of the link>.json` (`InfoCache`; only single videos, not
+  playlists). It lives **30 min** (the JSON holds signed stream URLs) and is deleted when stale (on the next `getInfo` and with the
+  old-download cleanup). No link in file names or logs.
+- A download of the same link (`startDownload`, same URL string as `getInfo`) waits while that `getInfo` is still running (max
+  90 s, cancel stops the wait), then uses the fresh file: the full download runs yt-dlp with `--load-info-json <file>` (yt-dlp
+  selects the format and downloads from it, the link argument is ignored); sections see below. If a download with the cached
+  info fails for any reason other than cancel (e.g. expired URLs, HTTP 403), the file is deleted and the normal path (yt-dlp on
+  the link) runs again automatically. No cache (share pop-up, expired, TikTok via the Worker): unchanged.
+
 ## Sections (Grab page only)
 - Dart: `VideoInfoSource` (`lib/video_info.dart`) is the only way the UI gets video info, so a different backend can replace
   yt-dlp's `getInfo` without UI changes. The app uses `PreferWorkerInfoSource`: `getWorkerInfo` for TikTok links, `getInfo` otherwise
   and whenever the Worker fails. The preview is a paused `video_player` (ExoPlayer) on `previewUrl`, seeked
   (debounced 150 ms) to the handle being dragged; the thumbnail shows while it loads or if it fails.
   The slider works in whole seconds (the end may be the exact duration); minimum 1 s; a video needs ≥ 2 s and a known length.
-- Native download (`DownloadService.downloadSection`, `Sections.kt`, `Formats.sectionArgs`): yt-dlp downloads **only the
+- Native download, first try: **own parallel HLS download** (`DownloadService.downloadSectionHls`, `HlsSection`, `Hls.kt`,
+  `HlsAssembler`) for mp4/webm/m4a when the info (cached, else one `yt-dlp -J`) has HLS formats:
+  - yt-dlp picks the formats from the cached info with the same rules as below (`--load-info-json … --simulate --print
+    %(format_id)s` + `Formats.sectionSelection`, e.g. `270+234-20`). Accepted: one HLS H.264 video + one HLS audio (m4a: one HLS
+    audio); anything else (VP9/AV1 HLS = fMP4, DASH, muxed TS) → next path.
+  - YouTube's HLS (checked 2026-12): VOD media playlists without EXT-X-MAP/keys; video segments are self-contained MPEG-TS (one
+    H.264 PES per frame, cut from the DASH file of the same quality, `slices=` byte ranges in the URL), audio segments are packed
+    ADTS AAC with an ID3 PRIV `com.apple.streaming.transportStreamTimestamp`; 3–7 s per segment, same durations in both lists.
+  - Both media playlists are fetched, the segments overlapping the window (section ± 3 s, by EXTINF times) are downloaded
+    **6 at a time** (OkHttp, both tracks in time order, 3 attempts each, 4xx other than 408/429 is final, cancel aborts the
+    calls), then muxed without re-encoding into one MP4/M4A with media3's `Mp4Muxer`.
+  - Time base (verified frame-exact by MD5 and sample-exact on the audio against a DASH download): video time of a frame =
+    TS PTS − (PTS − DTS of the first keyframe) (the reorder delay the DASH MP4 hides with an edit list, 0.04 s at 25 fps);
+    audio time = its ID3 timestamp + 1024 samples per frame. File time 0 = the first keyframe (its DTS in video time), audio
+    before it is dropped, so the section's range in the file is `range − windowStart` (`HlsTiming.cutRange`). Both tracks must
+    cover the whole section (unless the playlist ends first), else → next path.
+  - Progress: `running` with bytes over the estimated total (segment size from YouTube's `slices`, else duration × bitrate,
+    corrected by the sizes of finished segments; never goes backwards), ETA from an EMA of the speed, none in the first 3 s;
+    `processing` while muxing; then the usual cut. A 401–410 answer also deletes the cached info.
+  - **Any** failure → files deleted, state back to `fetching`, the yt-dlp section download below.
+- Native download, second try (`DownloadService.downloadSection`, `Sections.kt`, `Formats.sectionArgs`): yt-dlp downloads **only the
   section plus 3 s before and after** (start clamped to 0; an end past the video's end is harmless) with
   `--download-sections "*a-b"`. ffmpeg (7.1, bundled) fetches just those byte ranges and copies the streams; it starts at the
   keyframe before `a` and, in MP4, hides that pre-roll with an edit list, so time 0 of the file is exactly `a`
@@ -142,6 +172,7 @@ skip yt-dlp when possible:
   (YouTube has it up to 1080p; "max" stays resolution first), **HLS video preferred** (YouTube throttles ffmpeg's single
   open-ended request for a DASH file to ~1.8× playback speed; HLS is fetched per segment), AAC audio, merged to MP4.
   MP3: constant bitrate 192K, or 96K for `smallest`.
+  Uses the cached info with `--load-info-json` when there is one.
   Falls back to the **full download** (as before) when the section download fails or a video section is not MP4
   (WebM/Matroska has no edit list, so its start would be early by up to a GOP). Errors the full download would hit too
   (`private`, `unavailable`, `login_required`, `network`, `storage`) and cancel are reported directly. TikTok via the
@@ -204,9 +235,19 @@ The service owns the result of every download:
   finished tasks is kept for `getShareTask`.
 - History: SharedPreferences file `grabbit`, key `history` (max 30 entries, one per file path). On first use the v1.0.0 history
   (`flutter.history` in `FlutterSharedPreferences`, written by Dart then) is imported.
-- For video+audio downloads, `progress` runs 0→100 once per stream, then `processing`.
+- For video+audio downloads, `progress` runs 0→100 once per stream, then `processing`. yt-dlp's ETA is smoothed (`EtaSmoother`:
+  median of the last 5 values, then an EMA with a 5 s time constant that counts down between updates; none in the first 3 s of
+  each stream).
+- Timing log: `adb logcat -s GrabbitTiming` shows one line per phase (`info`, `info-cache hit|miss`, `select formats=…`,
+  `hls-playlists`, `hls-download segments= bytes= workers=`, `hls-mux`, `hls-section`, `hls-section-failed reason=…`,
+  `ytdlp-section`, `ytdlp-download cachedInfo=`, `cut`, `task state= path= format= quality=`) with durations in ms. Never
+  links, titles or file names.
 - Extra PlatformException codes: `bad_args`, `file_missing`, `no_app`, `native_error`, `busy`.
 - keepCopy on Android 7–9 asks for WRITE_EXTERNAL_STORAGE. If denied, or if the copy fails, `done` arrives with `savedUri: null`
   and `copyError` set (not an error).
-- JVM unit tests for `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`, `ClipRange`, `Clips`, `InfoJson`, `Mp3Cutter`, `TikTok`: `cd android && ./gradlew :app:testDebugUnitTest`.
+- JVM unit tests for `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`, `ClipRange`, `Clips`, `InfoJson`, `Mp3Cutter`, `TikTok`,
+  `Hls`/`TsDemuxer`/`Adts`/`HlsTiming`/`HlsAssembler`/`HlsSection.plan` (small ffmpeg-made TS/ADTS fixtures, the result read back with
+  media3's Mp4Extractor; `src/test/java/android/...` holds JVM stand-ins for TextUtils/Pair/SparseArray), `EtaEstimator`,
+  `EtaSmoother`, `SizeEstimate`, `InfoCache`: `cd android && ./gradlew :app:testDebugUnitTest`. Manual checks against real segments
+  or YouTube: `HlsSampleTest` and `HlsSectionTest.liveDownload` (environment variables in their docs; skipped otherwise).
 - Worker tests: `cd server && node --test`.
