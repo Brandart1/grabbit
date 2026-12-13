@@ -6,3 +6,4 @@
 - Clearer messages when Instagram wants a login or a post is private or gone.
 - TikTok photo slideshows are saved as pictures (all of them, in order) instead of failing. They use the same picture format as Instagram posts; the setting is now called "Picture posts".
 - Copied a YouTube, TikTok or Instagram link? When you open Grabbit, the Grab page offers it ("Grab copied link?"). It asks once per link; turn it off in Settings ("Offer copied links").
+- "Share a smaller copy" for finished videos (History menu, the Grab page and the download notification): Grabbit makes an MP4 of up to about 100 MB (up to 1080p) that messengers like WhatsApp send quickly, then opens the share sheet. The original stays as it is.

@@ -18,7 +18,9 @@ Both sides must match this file. Change it together with the code.
 | `getInfo` | `{url: String}` | `{title: String?, durationMs: int?, thumbnailUrl: String?, previewUrl: String?, previewHeaders: Map<String,String>?, previewIsHls: bool, isLive: bool, sizes: Map<String,int>}` for the Grab page, from `yt-dlp -J --no-playlist` with the same `--cache-dir` as downloads (waits while yt-dlp updates). `durationMs` is null for live/upcoming videos, unknown lengths and posts with several videos. `previewUrl` = a low-resolution (ideally 240–480p H.264, progressive before HLS) stream for the preview player, opened with `previewHeaders`; null if there is none (e.g. audio only). `sizes` = rough bytes of the **whole** video as MP4 (picture + sound) per video quality (`max`, `best`, `1080`, `720`, `smallest`; a quality without an estimate is missing, empty for live videos and when nothing is known; `SizeEstimates` in `Clips.kt`): yt-dlp's filesize / filesize_approx, else bitrate × duration; HLS variants only when nothing else has a size (their bitrate is a peak, ~3× YouTube's real size); the format picked loosely like `Formats.args` (Max: highest resolution, then fps, H.264 before VP9 before the rest, SDR; the others: H.264 first up to their height; checked against yt-dlp's own choice on the two test videos, within 1 %). Dart scales it by a section's share of the length. `getWorkerInfo` sends no `sizes`. A newer `getInfo` call stops the running one, which then fails with code `cancelled`. The full `-J` JSON is kept for the download that follows (see "Info cache"). Errors: `PlatformException` whose code is an error code (see "Error codes") and whose message is yt-dlp's error line(s). |
 | `getWorkerInfo` | `{url: String}` | Same map as `getInfo`, for TikTok links only, from the `grabbit-api` Worker (see "TikTok via the Worker"); no yt-dlp. `previewUrl` = the smallest H.264 video (from `formats` or `videoOnly`; the preview needs no sound), `previewHeaders` = the Worker's download headers (User-Agent, Referer, Cookie). A **photo slideshow** (see "TikTok photo slideshows") answers like `getPostInfo`: `imageCount` = its pictures, `videoCount` 0, `durationMs`/`previewUrl` null, `sizes` empty, `title` = the caption or "Photos by @user"; the Grab page then shows picture formats. Errors: `unsupported` (not a TikTok link, or the Worker is turned off in this build), `worker_failed` (anything else). Dart (`PreferWorkerInfoSource`) then calls `getInfo`. |
 | `getPostInfo` | `{url: String}` | Same map as `getInfo`, for Instagram post links (`/p/`) only, from our own extractor (see "Instagram posts"), plus `imageCount: int`, `videoCount: int`. `durationMs`/`previewUrl` null, `sizes` empty. Errors: `unsupported` (not a post link, or nothing in it), `login_required`, `private`, `unavailable`, `network`, `unknown`. Dart (`PreferWorkerInfoSource`) uses it only when `imageCount > 0` and calls `getInfo` (yt-dlp) otherwise and on any error. The post is cached in memory for the download that follows. |
-| `cancelDownload` | `{taskId: String}` | `null` |
+| `cancelDownload` | `{taskId: String}` | `null` (also cancels a smaller copy) |
+| `startSmallCopy` | `{path: String, title: String?, targetBytes: int?}` | `String` taskId of a "smaller copy" job for the finished video at `path` (see "Smaller copies"; `targetBytes` default 100 000 000). Runs in the service like a download (events, owner/notified, cancel), writes **no** history. Errors: `file_missing` (not a file in the downloads folder). |
+| `takeSmallCopyRequest` | – | MainActivity only: `{path, title}` of a "Share smaller" tap in a finished-download notification that opened the app, once (then null); null elsewhere. |
 | `shareFile` | `{path: String, mimeType: String}` | `null`; opens the system share sheet (FileProvider URI) |
 | `shareFiles` | `{paths: List<String>, mimeTypes: List<String>}` | `null`; one share sheet for several files (`ACTION_SEND_MULTIPLE`, FileProvider URIs, type = the common MIME type: the type itself when all are equal, `image/*` or `video/*` when they share the top level, else `*/*`; `Formats.commonMime`). Used for Instagram posts. Errors like `shareFile` (`file_missing` if any file is gone). |
 | `openFile` | `{path: String, mimeType: String}` | `null`; `ACTION_VIEW` (used from history) |
@@ -39,6 +41,7 @@ Both sides must match this file. Change it together with the code.
 | method | args | meaning |
 |---|---|---|
 | `shareChanged` | – | Only in `ShareActivity`: a new link was shared into the pop-up that is already open. Dart calls `getShareTask` again and shows the new download. |
+| `smallCopyRequested` | – | Only in `MainActivity`: a "Share smaller" notification tap reached the running app. Dart calls `takeSmallCopyRequest`. |
 
 ### Extracting the URL
 First `https?://[^\s<>"]+` match (case-insensitive, `\s` = ECMAScript whitespace), trailing `.,;:!?)]}>'"…` removed,
@@ -51,7 +54,7 @@ Broadcast stream of maps, one per state change / progress tick:
 ```
 {
   taskId: String,
-  state: "queued" | "fetching" | "running" | "processing" | "clipping" | "done" | "error" | "cancelled",
+  state: "queued" | "fetching" | "running" | "processing" | "clipping" | "converting" | "done" | "error" | "cancelled",
   progress: double,        // 0..100, -1 if unknown (running and clipping)
   etaSeconds: int,         // -1 if unknown
   title: String?,          // video title once known
@@ -67,13 +70,14 @@ Broadcast stream of maps, one per state change / progress tick:
   notified: bool,          // on done/error: true = the owner UI could not present the result, so a
                            // notification was posted; Dart must not open the share sheet then
   errorCode: "private" | "unavailable" | "unsupported" | "network" | "login_required" | "storage"
-           | "clip_failed" | "cancelled" | "unknown" | null,
+           | "clip_failed" | "export_failed" | "file_missing" | "cancelled" | "unknown" | null,
   errorMessage: String?    // raw last line(s) from yt-dlp, for a "details" expander
 }
 ```
 "fetching" = yt-dlp is starting and extracting the video info (before the first `[download]` line).
 "processing" = yt-dlp finished downloading, ffmpeg merging/converting.
 "clipping" = only for a section: the finished download is being cut (progress 0..100 when known), see "Sections".
+"converting" = only for a smaller copy (`startSmallCopy`): re-encoding (progress 0..100 when known), see "Smaller copies".
 
 ### Error codes
 Checked in this order (first match wins) on yt-dlp's output, in `Errors.code` (`Formats.kt`); texts in `friendlyError` (`lib/models.dart`):
@@ -320,6 +324,32 @@ skip yt-dlp when possible:
   a copy cut takes about a second per few hundred MB on the homelab).
 - File name: the download's name plus the range, e.g. `Title_id_0m42s-1m10s.mp4` (`Clips.fileName`).
 - The history entry has `clipStartMs`/`clipEndMs`; the History page shows "Section 0:42–1:10".
+
+## Smaller copies ("Share a smaller copy")
+- Offered for single videos: History (⋮ → "Share a smaller copy"), the Grab page's result card ("Share smaller") and the
+  "Download finished" notification (action "Share smaller": opens MainActivity with action
+  `io.github.brandart1.grabbit.SMALL_COPY` + `path`/`title`; Dart takes it with `takeSmallCopyRequest` at start and on
+  `smallCopyRequested`). Dart's dialog (`lib/small_copy.dart`) starts `startSmallCopy`, shows progress with Cancel, and on
+  `done` (not `notified`) opens the share sheet (`shareFile`, `video/mp4`) and closes. The share pop-up does not offer it.
+- Native (`DownloadService.runSmallCopy`, `SmallCopy.kt`): output `<name>_small.mp4` **next to the original** (the original is
+  never changed); a copy newer than the original is reused at once. A source that is already H.264 MP4 with AAC (or no)
+  sound, ≤ 1080 short side and ≤ the target is shared as is (`done` with the original's path). Otherwise media3 Transformer:
+  H.264 + AAC in MP4, `Presentation.createForShortSide`, encoder bitrates from `SmallCopy.plan`, HDR tone-mapped to SDR,
+  encoder fallback on. Partial output `<name>_small.part.mp4`, deleted on cancel/failure. Timing line `small-copy`.
+- `SmallCopy.plan` (JVM-tested, `SmallCopyTest`): budget = target × 8 × 0.95 / duration − audio (AAC 128 kbps, 96 kbps when
+  the whole copy gets < 1 Mbps). Resolution by budget, after Android's guidance for shared video
+  (developer.android.com/media/optimize/sharing: ≥ 5 Mbps 1080p, 1.5–5 Mbps 720p, below SD): ≥ 5 Mbps → 1080p (cap 8 Mbps),
+  ≥ 1.5 Mbps → 720p (cap 5 Mbps; Android recommends 4–5 Mbps at 720p for sharing), ≥ 0.7 Mbps → 480p (cap 2.5 Mbps), else
+  360p (cap 1.2 Mbps, floor 250 kbps: a very long video then exceeds the target). Never above the source's short side
+  (even pixels) or its video bitrate. Unknown length → 720p at 4 Mbps. With 100 MB: up to ~2 min 1080p, ~8 min 720p,
+  ~18 min 480p, longer 360p.
+- Why ~100 MB: WhatsApp sends a video message at most as 720p ("HD", since 2023; "SD" = 480p) and re-encodes what it gets,
+  so more than ~1080p/8 Mbps only costs upload time; a 1 h 4K original took ~15 min to upload (alpha.6 test) while WhatsApp
+  compressed it to ~180 MB anyway. Files sent as a document are kept as is (up to 2 GB), so the original stays the choice
+  for that. Not measured: whether WhatsApp skips its own re-encode for our copies.
+- Result: `done` with `filePath`/`filePaths` = the copy, `mimeType` `video/mp4`; not presentable → notification "Smaller copy
+  ready" (Share, tap opens). Errors: `export_failed` (Transformer failed, e.g. no encoder), `file_missing`; not presentable →
+  "Couldn't make a smaller copy" notification.
 
 ## Share flow (native start)
 1. `ShareActivity.onCreate` (before the Flutter engine exists) and `onNewIntent`: take `EXTRA_TEXT`, extract the URL natively,
