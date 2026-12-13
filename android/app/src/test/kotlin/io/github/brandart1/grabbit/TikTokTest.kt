@@ -93,31 +93,152 @@ class TikTokTest {
     @Test
     fun picksByQuality() {
         val formats = TikTok.parse(answer).formats
-        fun pick(q: String, fmt: String = "mp4") = TikTok.pick(formats, fmt, q)!!.url
+        fun pick(q: String) = TikTok.pick(formats, q)!!.url
         assertEquals("https://v16.tiktok.com/a", pick("best")) // highest-res H.264, best bitrate
         assertEquals("https://v16.tiktok.com/c", pick("max")) // 720x1280 H.265
         assertEquals("https://v16.tiktok.com/a", pick("1080"))
         assertEquals("https://v16.tiktok.com/a", pick("720")) // H.264 preferred at or below 720
         assertEquals("https://v16.tiktok.com/e", pick("smallest")) // smallest file at the lowest res
-        assertEquals("https://v16.tiktok.com/e", pick("best", "m4a"))
+        // No separate sound: M4A comes from the smallest file.
+        val m4a = TikTok.choose(TikTok.parse(answer), "m4a", "best")!!
+        assertEquals("https://v16.tiktok.com/e", m4a.video!!.url)
+        assertNull(m4a.audio)
     }
 
     @Test
     fun pickEdgeCases() {
-        assertNull(TikTok.pick(emptyList(), "mp4", "best"))
+        assertNull(TikTok.pick(emptyList(), "best"))
         // No H.264: best falls back to the highest resolution.
         val hevc = listOf(f("x", 576, 1024, "h265", 1), f("y", 1080, 1920, "h265", 1))
-        assertEquals("y", TikTok.pick(hevc, "mp4", "best")!!.url)
+        assertEquals("y", TikTok.pick(hevc, "best")!!.url)
         // 720 cap uses the short side: 1080x1920 is too big, 720x1280 fits.
         val sizes = listOf(f("big", 1080, 1920, "h264", 3), f("hd", 720, 1280, "h265", 2), f("sd", 576, 1024, "h264", 1))
-        assertEquals("sd", TikTok.pick(sizes, "mp4", "720")!!.url) // H.264 first within the cap
-        assertEquals("big", TikTok.pick(sizes, "mp4", "1080")!!.url)
-        assertEquals("big", TikTok.pick(sizes, "mp4", "max")!!.url)
+        assertEquals("sd", TikTok.pick(sizes, "720")!!.url) // H.264 first within the cap
+        assertEquals("big", TikTok.pick(sizes, "1080")!!.url)
+        assertEquals("big", TikTok.pick(sizes, "max")!!.url)
         // Nothing at or below the cap: the smallest there is.
         val huge = listOf(f("4k", 2160, 3840, "h264", 9), f("2k", 1440, 2560, "h264", 5))
-        assertEquals("2k", TikTok.pick(huge, "mp4", "720")!!.url)
+        assertEquals("2k", TikTok.pick(huge, "720")!!.url)
         // Unknown quality behaves like best.
-        assertEquals("big", TikTok.pick(sizes, "mp4", "weird")!!.url)
+        assertEquals("big", TikTok.pick(sizes, "weird")!!.url)
+    }
+
+    // Like a longer TikTok: one H.264 720p with sound, H.265 DASH gears without, two sound files.
+    private val dashAnswer = """
+        {"platform":"tiktok","id":"7000000000000000003","title":"Longer clip","duration":163,
+         "thumbnail":null,"uploader":"example_news",
+         "formats":[
+          {"url":"https://v16.tiktok.com/m","headers":{"Cookie":"tt_chain_token=x"},"width":720,"height":1280,
+           "codec":"h264","bitrate":1049510,"size":21429683,"ext":"mp4"}],
+         "videoOnly":[
+          {"url":"https://v16.tiktok.com/d1080","fallbackUrls":["https://v19.tiktok.com/d1080"],"headers":{},
+           "width":1080,"height":1920,"codec":"h265","bitrate":1525629,"size":22304078,"ext":"mp4","audioId":"hi"},
+          {"url":"https://v16.tiktok.com/d720","headers":{},"width":720,"height":1280,"codec":"h265",
+           "bitrate":550771,"size":9223517,"ext":"mp4","audioId":"hi"},
+          {"url":"https://v16.tiktok.com/d540","headers":{},"width":576,"height":1024,"codec":"h265",
+           "bitrate":471769,"size":7933318,"ext":"mp4","audioId":null}],
+         "audio":[
+          {"id":"hi","url":"https://v16.tiktok.com/ahi","fallbackUrls":["https://v19.tiktok.com/ahi"],
+           "headers":{"Cookie":"tt_chain_token=x"},"bitrate":64869,"size":1326677,"ext":"m4a"},
+          {"id":"lo","url":"https://v16.tiktok.com/alo","headers":{},"bitrate":48992,"size":999647,"ext":"m4a"}]}
+    """.trimIndent()
+
+    @Test
+    fun parsesVideoOnlyAndAudio() {
+        val v = TikTok.parse(dashAnswer)
+        assertEquals(1, v.formats.size)
+        assertTrue(v.formats[0].hasAudio)
+        assertEquals(3, v.videoOnly.size)
+        assertTrue(v.videoOnly.none { it.hasAudio })
+        assertEquals("hi", v.videoOnly[0].audioId)
+        assertNull(v.videoOnly[2].audioId)
+        assertEquals(listOf("https://v19.tiktok.com/d1080"), v.videoOnly[0].fallbackUrls)
+        assertEquals(2, v.audio.size)
+        val a = v.audio[0]
+        assertEquals("hi", a.id)
+        assertEquals(64869L, a.bitrate)
+        assertEquals(1326677L, a.size)
+        assertEquals(listOf("https://v19.tiktok.com/ahi"), a.fallbackUrls)
+        assertEquals("tt_chain_token=x", a.headers["Cookie"])
+        assertEquals(4, v.allVideo.size)
+    }
+
+    @Test
+    fun videoOnlyIgnoredWithoutAudio() {
+        val noAudio = org.json.JSONObject(dashAnswer).apply { remove("audio") }.toString()
+        val v = TikTok.parse(noAudio)
+        assertTrue(v.audio.isEmpty())
+        assertTrue(v.videoOnly.isEmpty())
+        // Only video-only gears (formats empty) still parses when there is sound.
+        val onlyDash = dashAnswer.replace(Regex(""""formats":\[[^\]]*]"""), "\"formats\":[]")
+        val d = TikTok.parse(onlyDash)
+        assertTrue(d.formats.isEmpty())
+        assertEquals(3, d.videoOnly.size)
+        // An old Worker answer has neither list.
+        assertTrue(TikTok.parse(answer).videoOnly.isEmpty())
+    }
+
+    @Test
+    fun choosesAcrossFormatsAndVideoOnly() {
+        val v = TikTok.parse(dashAnswer)
+        fun c(q: String, fmt: String = "mp4") = TikTok.choose(v, fmt, q)!!
+        // best: the H.264 with sound, no mux.
+        c("best").let { assertEquals("https://v16.tiktok.com/m", it.video!!.url); assertNull(it.audio) }
+        // max: the 1080p H.265 gear plus the sound it names.
+        c("max").let {
+            assertEquals("https://v16.tiktok.com/d1080", it.video!!.url)
+            assertEquals("hi", it.audio!!.id)
+        }
+        // 1080 / 720: H.264 preferred within the cap.
+        assertEquals("https://v16.tiktok.com/m", c("1080").video!!.url)
+        assertEquals("https://v16.tiktok.com/m", c("720").video!!.url)
+        // smallest: the 540p gear; it names no sound, so the best sound.
+        c("smallest").let {
+            assertEquals("https://v16.tiktok.com/d540", it.video!!.url)
+            assertEquals("hi", it.audio!!.id)
+        }
+        // M4A: the sound file alone.
+        c("best", "m4a").let { assertNull(it.video); assertEquals("hi", it.audio!!.id) }
+        c("smallest", "m4a").let { assertNull(it.video); assertEquals("lo", it.audio!!.id) }
+    }
+
+    @Test
+    fun equalResolutionPrefersSound() {
+        val withSound = f("s", 720, 1280, "h265", 1)
+        val silent = withSound.copy(url = "v", bitrate = 9, hasAudio = false)
+        assertEquals("s", TikTok.pick(listOf(silent, withSound), "max")!!.url)
+        assertEquals("s", TikTok.pick(listOf(silent, withSound), "best")!!.url)
+    }
+
+    @Test
+    fun audioForFallsBackToBest() {
+        val v = TikTok.parse(dashAnswer)
+        assertEquals("hi", TikTok.audioFor(v, v.videoOnly[0].copy(audioId = "unknown"))!!.id)
+        assertEquals("hi", TikTok.audioFor(v, v.videoOnly[2])!!.id)
+        val lo = v.videoOnly[0].copy(audioId = "lo")
+        assertEquals("lo", TikTok.audioFor(v, lo)!!.id)
+    }
+
+    @Test
+    fun progressOverParts() {
+        val p = TikTok.Progress(listOf(900L, 100L), 0)
+        assertEquals(0.0, p.update(0, 0, 0, 0).first, 0.0)
+        val (pct, eta) = p.update(0, 450, 900, 2_000_000_000)
+        assertEquals(45.0, pct, 1e-9)
+        assertEquals(2, eta) // 450 bytes in 2 s, 550 left
+        assertEquals(55.0, p.update(1, 100, 100, 2_000_000_000).first, 1e-9)
+        assertEquals(100.0, p.update(0, 900, 900, 3_000_000_000).first, 1e-9)
+        // An unknown size makes the whole progress unknown until it is known.
+        val u = TikTok.Progress(listOf(0L, 100L), 0)
+        assertEquals(-1.0, u.update(1, 50, 100, 1).first, 0.0)
+        assertEquals(50.0, u.update(0, 50, 100, 1).first, 1e-9)
+    }
+
+    @Test
+    fun previewMayBeVideoOnly() {
+        assertEquals("https://v16.tiktok.com/m", TikTok.infoMap(TikTok.parse(dashAnswer))["previewUrl"])
+        val onlyDash = TikTok.parse(dashAnswer.replace(Regex(""""formats":\[[^\]]*]"""), "\"formats\":[]"))
+        assertEquals("https://v16.tiktok.com/d540", TikTok.infoMap(onlyDash)["previewUrl"])
     }
 
     @Test
