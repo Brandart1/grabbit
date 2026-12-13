@@ -14,12 +14,13 @@ Both sides must match this file. Change it together with the code.
 | method | args | returns |
 |---|---|---|
 | `getShareTask` | – | `null` when not a share launch, else `{url: String?, taskId: String?, event: Map?}`: `url` = the link found in the shared text (null → Dart shows "couldn't find a link"); `taskId` = the download the native side already started for it (null → Dart starts one with `startDownload`); `event` = that task's newest progress event (same map as on the EventChannel; it may already be `done`/`error`). Dart must listen to the EventChannel **before** calling this, so nothing is missed in between. |
-| `startDownload` | `{url: String, format: "mp4"\|"webm"\|"m4a"\|"mp3", quality: "max"\|"best"\|"1080"\|"720"\|"smallest", keepCopy: bool}` | `String` taskId. Download runs in a foreground service. The calling activity becomes the task's owner (see "Who presents the result"). |
+| `startDownload` | `{url: String, format: "mp4"\|"webm"\|"m4a"\|"mp3", quality: "max"\|"best"\|"1080"\|"720"\|"smallest", keepCopy: bool, clipStartMs: int?, clipEndMs: int?}` | `String` taskId. Download runs in a foreground service. The calling activity becomes the task's owner (see "Who presents the result"). `clipStartMs`/`clipEndMs` (both or neither; start ≥ 0, end − start ≥ 1000) = keep only that section, see "Sections"; else `PlatformException(code: "bad_args")`. The share pop-up never sends them. |
+| `getInfo` | `{url: String}` | `{title: String?, durationMs: int?, thumbnailUrl: String?, previewUrl: String?, previewHeaders: Map<String,String>?, previewIsHls: bool, isLive: bool}` for the Grab page, from `yt-dlp -J --no-playlist` with the same `--cache-dir` as downloads (waits while yt-dlp updates). `durationMs` is null for live/upcoming videos, unknown lengths and posts with several videos. `previewUrl` = a low-resolution (ideally 240–480p H.264, progressive before HLS) stream for the preview player, opened with `previewHeaders`; null if there is none (e.g. audio only). A newer `getInfo` call stops the running one, which then fails with code `cancelled`. Errors: `PlatformException` whose code is an error code (see "Error codes") and whose message is yt-dlp's error line(s). |
 | `cancelDownload` | `{taskId: String}` | `null` |
 | `shareFile` | `{path: String, mimeType: String}` | `null`; opens the system share sheet (FileProvider URI) |
 | `openFile` | `{path: String, mimeType: String}` | `null`; `ACTION_VIEW` (used from history) |
 | `fileExists` | `{path: String}` | `bool` |
-| `getHistory` | – | `String` JSON array, newest first, of `{title, url, path, mimeType, format, date}` (`date` = local ISO-8601 without zone). The history is owned and written by the native side. |
+| `getHistory` | – | `String` JSON array, newest first, of `{title, url, path, mimeType, format, date, clipStartMs?, clipEndMs?}` (`date` = local ISO-8601 without zone; `clipStartMs`/`clipEndMs` only for a section, in ms). The history is owned and written by the native side. |
 | `removeHistory` | `{path: String}` | `String` the new history JSON |
 | `showToast` | `{message: String}` | `null`; a system toast (stays visible over the share sheet) |
 | `updateYtDlp` | – | `String` `"updated"` \| `"up_to_date"` (manual button, always checks); throws `PlatformException(code: "update_failed")`, or `code: "busy"` while a download (or another update) is running |
@@ -47,8 +48,8 @@ Broadcast stream of maps, one per state change / progress tick:
 ```
 {
   taskId: String,
-  state: "queued" | "fetching" | "running" | "processing" | "done" | "error" | "cancelled",
-  progress: double,        // 0..100, -1 if unknown
+  state: "queued" | "fetching" | "running" | "processing" | "clipping" | "done" | "error" | "cancelled",
+  progress: double,        // 0..100, -1 if unknown (running and clipping)
   etaSeconds: int,         // -1 if unknown
   title: String?,          // video title once known
   filePath: String?,       // on done: absolute path in app storage (shareable via FileProvider)
@@ -59,12 +60,13 @@ Broadcast stream of maps, one per state change / progress tick:
   notified: bool,          // on done/error: true = the owner UI could not present the result, so a
                            // notification was posted; Dart must not open the share sheet then
   errorCode: "private" | "unavailable" | "unsupported" | "network" | "login_required" | "storage"
-           | "cancelled" | "unknown" | null,
+           | "clip_failed" | "cancelled" | "unknown" | null,
   errorMessage: String?    // raw last line(s) from yt-dlp, for a "details" expander
 }
 ```
 "fetching" = yt-dlp is starting and extracting the video info (before the first `[download]` line).
 "processing" = yt-dlp finished downloading, ffmpeg merging/converting.
+"clipping" = only for a section: the finished download is being cut (progress 0..100 when known), see "Sections".
 
 ### Error codes
 Checked in this order (first match wins) on yt-dlp's output, in `Errors.code` (`Formats.kt`); texts in `friendlyError` (`lib/models.dart`):
@@ -77,6 +79,9 @@ Checked in this order (first match wins) on yt-dlp's output, in `Errors.code` (`
    (but not "requested format is not available" or a country block). "This video isn't available anymore. It may have been deleted or made private."
 7. `unknown` – everything else.
 
+Not from yt-dlp: `clip_failed` – the download worked but cutting the section failed on this phone (e.g. no decoder for the codec).
+"The video was downloaded, but this phone couldn't cut the section." The full file is not kept.
+
 ## Formats
 - mp4: prefer H.264/AAC in MP4 (plays everywhere, WhatsApp-friendly); merge to mp4.
 - webm: best webm.
@@ -87,6 +92,21 @@ Checked in this order (first match wins) on yt-dlp's output, in `Errors.code` (`
     as MP4 (merge/remux; VP9 or AV1 video inside, which not every app plays). If ffmpeg cannot write that MP4, the download is retried once
     as mkv. For webm, `max` is the same as `best` (the best resolution webm). Audio formats ignore quality (Dart sends `best`).
   - `1080` / `720` cap the height; `smallest` = worst video that still has audio.
+
+## Sections (Grab page only)
+- Dart: `VideoInfoSource` (`lib/video_info.dart`) is the only way the UI gets video info, so a different backend can replace
+  yt-dlp's `getInfo` without UI changes. The preview is a paused `video_player` (ExoPlayer) on `previewUrl`, seeked
+  (debounced 150 ms) to the handle being dragged; the thumbnail shows while it loads or if it fails.
+  The slider works in whole seconds (the end may be the exact duration); minimum 1 s; a video needs ≥ 2 s and a known length.
+- Native (`DownloadService.cutSection`, `Clipper.kt`): the file is downloaded as usual (MP3: constant bitrate 192K, or 96K for
+  `smallest`), then cut without yt-dlp/ffmpeg, the full file deleted and replaced by the section:
+  - video (mp4, webm, mkv fallback) → androidx.media3 Transformer with a `ClippingConfiguration`; video is re-encoded to
+    H.264 (HDR tone-mapped to SDR), audio to AAC, in **MP4**. A start after 0 always re-encodes, so the cut is exact.
+    **WebM sections are therefore MP4** (the Grab page says so; history `format` is `mp4`).
+  - m4a → Transformer, audio only, AAC in M4A.
+  - mp3 → `Mp3Cutter` (frame copy, no re-encode; within half a frame ≈ 13 ms; Xing/Info frame dropped, ID3 tags kept).
+- File name: the download's name plus the range, e.g. `Title_id_0m42s-1m10s.mp4` (`Clips.fileName`).
+- The history entry has `clipStartMs`/`clipEndMs`; the History page shows "Section 0:42–1:10".
 
 ## Share flow (native start)
 1. `ShareActivity.onCreate` (before the Flutter engine exists) and `onNewIntent`: take `EXTRA_TEXT`, extract the URL natively,
@@ -134,4 +154,4 @@ The service owns the result of every download:
 - Extra PlatformException codes: `bad_args`, `file_missing`, `no_app`, `native_error`, `busy`.
 - keepCopy on Android 7–9 asks for WRITE_EXTERNAL_STORAGE. If denied, or if the copy fails, `done` arrives with `savedUri: null`
   and `copyError` set (not an error).
-- JVM unit tests for `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`: `cd android && ./gradlew :app:testDebugUnitTest`.
+- JVM unit tests for `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`, `ClipRange`, `Clips`, `InfoJson`, `Mp3Cutter`: `cd android && ./gradlew :app:testDebugUnitTest`.
