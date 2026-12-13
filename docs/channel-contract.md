@@ -14,14 +14,16 @@ Both sides must match this file. Change it together with the code.
 | method | args | returns |
 |---|---|---|
 | `getShareTask` | – | `null` when not a share launch, else `{url: String?, taskId: String?, event: Map?}`: `url` = the link found in the shared text (null → Dart shows "couldn't find a link"); `taskId` = the download the native side already started for it (null → Dart starts one with `startDownload`); `event` = that task's newest progress event (same map as on the EventChannel; it may already be `done`/`error`). Dart must listen to the EventChannel **before** calling this, so nothing is missed in between. |
-| `startDownload` | `{url: String, format: "mp4"\|"webm"\|"m4a"\|"mp3", quality: "max"\|"best"\|"1080"\|"720"\|"smallest", keepCopy: bool, clipStartMs: int?, clipEndMs: int?}` | `String` taskId. Download runs in a foreground service. The calling activity becomes the task's owner (see "Who presents the result"). `clipStartMs`/`clipEndMs` (both or neither; start ≥ 0, end − start ≥ 1000) = keep only that section, see "Sections"; else `PlatformException(code: "bad_args")`. The share pop-up never sends them. |
+| `startDownload` | `{url: String, format: "mp4"\|"webm"\|"m4a"\|"mp3", quality: "max"\|"best"\|"1080"\|"720"\|"smallest", keepCopy: bool, clipStartMs: int?, clipEndMs: int?, imageFormat: "jpg"\|"png"\|"webp"?}` | `String` taskId. `imageFormat` (missing or unknown = jpg) only matters for Instagram posts with pictures (see "Instagram posts"); `format`/`quality` are then used if the post turns out to have videos only. Download runs in a foreground service. The calling activity becomes the task's owner (see "Who presents the result"). `clipStartMs`/`clipEndMs` (both or neither; start ≥ 0, end − start ≥ 1000) = keep only that section, see "Sections"; else `PlatformException(code: "bad_args")`. The share pop-up never sends them. |
 | `getInfo` | `{url: String}` | `{title: String?, durationMs: int?, thumbnailUrl: String?, previewUrl: String?, previewHeaders: Map<String,String>?, previewIsHls: bool, isLive: bool, sizes: Map<String,int>}` for the Grab page, from `yt-dlp -J --no-playlist` with the same `--cache-dir` as downloads (waits while yt-dlp updates). `durationMs` is null for live/upcoming videos, unknown lengths and posts with several videos. `previewUrl` = a low-resolution (ideally 240–480p H.264, progressive before HLS) stream for the preview player, opened with `previewHeaders`; null if there is none (e.g. audio only). `sizes` = rough bytes of the **whole** video as MP4 (picture + sound) per video quality (`max`, `best`, `1080`, `720`, `smallest`; a quality without an estimate is missing, empty for live videos and when nothing is known; `SizeEstimates` in `Clips.kt`): yt-dlp's filesize / filesize_approx, else bitrate × duration; HLS variants only when nothing else has a size (their bitrate is a peak, ~3× YouTube's real size); the format picked loosely like `Formats.args` (Max: highest resolution, then fps, H.264 before VP9 before the rest, SDR; the others: H.264 first up to their height; checked against yt-dlp's own choice on the two test videos, within 1 %). Dart scales it by a section's share of the length. `getWorkerInfo` sends no `sizes`. A newer `getInfo` call stops the running one, which then fails with code `cancelled`. The full `-J` JSON is kept for the download that follows (see "Info cache"). Errors: `PlatformException` whose code is an error code (see "Error codes") and whose message is yt-dlp's error line(s). |
 | `getWorkerInfo` | `{url: String}` | Same map as `getInfo`, for TikTok links only, from the `grabbit-api` Worker (see "TikTok via the Worker"); no yt-dlp. `previewUrl` = the smallest H.264 video (from `formats` or `videoOnly`; the preview needs no sound), `previewHeaders` = the Worker's download headers (User-Agent, Referer, Cookie). Errors: `unsupported` (not a TikTok link, or the Worker is turned off in this build), `worker_failed` (anything else). Dart (`PreferWorkerInfoSource`) then calls `getInfo`. |
+| `getPostInfo` | `{url: String}` | Same map as `getInfo`, for Instagram post links (`/p/`) only, from our own extractor (see "Instagram posts"), plus `imageCount: int`, `videoCount: int`. `durationMs`/`previewUrl` null, `sizes` empty. Errors: `unsupported` (not a post link, or nothing in it), `login_required`, `private`, `unavailable`, `network`, `unknown`. Dart (`PreferWorkerInfoSource`) uses it only when `imageCount > 0` and calls `getInfo` (yt-dlp) otherwise and on any error. The post is cached in memory for the download that follows. |
 | `cancelDownload` | `{taskId: String}` | `null` |
 | `shareFile` | `{path: String, mimeType: String}` | `null`; opens the system share sheet (FileProvider URI) |
+| `shareFiles` | `{paths: List<String>, mimeTypes: List<String>}` | `null`; one share sheet for several files (`ACTION_SEND_MULTIPLE`, FileProvider URIs, type = the common MIME type: the type itself when all are equal, `image/*` or `video/*` when they share the top level, else `*/*`; `Formats.commonMime`). Used for Instagram posts. Errors like `shareFile` (`file_missing` if any file is gone). |
 | `openFile` | `{path: String, mimeType: String}` | `null`; `ACTION_VIEW` (used from history) |
 | `fileExists` | `{path: String}` | `bool` |
-| `getHistory` | – | `String` JSON array, newest first, of `{title, url, path, mimeType, format, date, clipStartMs?, clipEndMs?}` (`date` = local ISO-8601 without zone; `clipStartMs`/`clipEndMs` only for a section, in ms). The history is owned and written by the native side. |
+| `getHistory` | – | `String` JSON array, newest first, of `{title, url, path, mimeType, format, date, clipStartMs?, clipEndMs?, files?, thumbnail?}` (`date` = local ISO-8601 without zone; `clipStartMs`/`clipEndMs` only for a section, in ms). Instagram posts with pictures: **one** entry per post, `files` = `[{path, mimeType}]` of all items in order (`path` = the first, `mimeType` = their common type), `format` = the image format (`jpg`/`png`/`webp`), `thumbnail` = path of the first picture. Dart opens/shares such an entry with `shareFiles` (all items). The history is owned and written by the native side. |
 | `removeHistory` | `{path: String}` | `String` the new history JSON |
 | `showToast` | `{message: String}` | `null`; a system toast (stays visible over the share sheet) |
 | `updateYtDlp` | – | `String` `"updated"` \| `"up_to_date"` (manual button, always checks); throws `PlatformException(code: "update_failed")`, or `code: "busy"` while a download (or another update) is running |
@@ -53,9 +55,13 @@ Broadcast stream of maps, one per state change / progress tick:
   progress: double,        // 0..100, -1 if unknown (running and clipping)
   etaSeconds: int,         // -1 if unknown
   title: String?,          // video title once known
-  filePath: String?,       // on done: absolute path in app storage (shareable via FileProvider)
-  mimeType: String?,       // on done
+  filePath: String?,       // on done: absolute path in app storage (shareable via FileProvider);
+                           //   the first file when there are several
+  mimeType: String?,       // on done (of filePath)
+  filePaths: [String]?,    // on done: all files in order (one, or every item of an Instagram post)
+  mimeTypes: [String]?,    // on done: their MIME types
   savedUri: String?,       // on done, if keepCopy: MediaStore uri of the gallery/Downloads copy
+                           //   (of the first file; null unless every file was copied)
   copyError: "permission_denied" | "failed" | null,
                            // on done: set exactly when keepCopy was asked for and savedUri is null
   notified: bool,          // on done/error: true = the owner UI could not present the result, so a
@@ -82,6 +88,78 @@ Checked in this order (first match wins) on yt-dlp's output, in `Errors.code` (`
 
 Not from yt-dlp: `clip_failed` – the download worked but cutting the section failed on this phone (e.g. no decoder for the codec).
 "The video was downloaded, but this phone couldn't cut the section." The full file is not kept.
+
+## Link kinds
+`LinkKind.of` (Kotlin, `LinkKind.kt`) and `linkKindOf` (Dart, `lib/models.dart`) give the same answer; both are tested with the
+same cases (`LinkKindTest.kt`, `test/link_kind_test.dart`); change them together. Only `^https?://` links (case-insensitive);
+host = the part before the first `/`, `?` or `#`, without user info (`…@`), port, trailing dots and a leading `www.`, lower case.
+- `youtube`: `youtu.be`, `youtube.com` or `youtube-nocookie.com` and their subdomains (`m.`, `music.`).
+- `tiktok`: `tiktok.com` and subdomains (`vm.`, `vt.`).
+- `instagram_post`: `instagram.com` and subdomains, path `^(/<user>)?/p/<shortcode>` (like yt-dlp's InstagramIE; `<user>` is
+  not `share`, case-insensitive).
+- `instagram_reel`: every other `instagram.com` link (`/reel/`, `/reels/`, `/tv/`, stories, `/share/…`).
+- `other`: everything else.
+
+## Defaults per kind (Settings)
+- Video defaults per **video kind**: `youtube`, `tiktok`, `instagram` (reels, video posts, and the videos-only fallback of
+  `/p/` links), `other`. `instagram_post` and `instagram_reel` both use `instagram`: a `/p/` link is pictures or a video only
+  once it has been read. One picture format (`imageFormat`: jpg/png/webp) for Instagram posts with pictures. "Also save a copy"
+  stays one global switch.
+- Storage (Dart's `shared_preferences`, file `FlutterSharedPreferences`, keys with the plugin's `flutter.` prefix; Dart's
+  `Store` is the only writer, the native side reads them, `DownloadSettings.forKind` in `Prefs.kt`):
+  `flutter.format.<kind>` / `flutter.quality.<kind>` (String), `flutter.imageFormat` (String), `flutter.keepCopy` (Boolean).
+- Migration: `flutter.format` / `flutter.quality` (the single default before 2.0.0-alpha.7) are only read: a kind without its
+  own key takes them (each key on its own), so every video kind starts with the old default; nothing is rewritten. Dart writes
+  all kinds' keys on every settings change. Missing/unknown values: mp4 / best / jpg / false; audio formats send quality `best`.
+- The share pop-up starts with the default of the link's kind (native, before Flutter is up); its Retry (Dart) uses
+  `AppSettings.forLink`. The Grab page preselects the kind's default of the link in the field (`other` while it is empty);
+  a format/quality picked on the page wins for that grab.
+
+## Instagram posts
+yt-dlp saves no pictures, so `/p/` links (kind `instagram_post`) go through our own extractor on the phone first
+(`Instagram.kt` pure and JVM-tested, `InstagramClient.kt` network). No login, no stored cookies (the cookies Instagram sets are
+kept in memory for one extraction). The request shape is yt-dlp's (`yt_dlp/extractor/instagram.py`, InstagramIE, logged-out
+path, 2026.12.12; Unlicense, credited in the code), with a desktop Chrome User-Agent:
+1. `GET https://www.instagram.com/` → LSD token (`<script id="__eqmc">` JSON key `l`, else `["LSD",[],{"token":"…"}`).
+2. `GET /api/v1/web/get_ruling_for_content/?content_type=MEDIA&target_id=<media id>` with `X-IG-App-ID: 936619743392459`,
+   `X-ASBD-ID: 359341`, `X-IG-WWW-Claim: 0`, `Origin`, `Accept: */*` → `csrftoken` cookie; a non-`ok` status carries a reason
+   ("Restricted Video" → `login_required`, else the usual error words, default `unavailable`). Media id = the shortcode as base 64
+   (`A–Z a–z 0–9 - _`); shortcodes longer than 28 characters (private posts) lose their last 28.
+3. `POST https://www.instagram.com/api/graphql`, form `lsd`, `fb_api_caller_class=RelayModern`,
+   `fb_api_req_friendly_name=PolarisLoggedOutDesktopWWWPostRootContentQuery`, `server_timestamps=true`,
+   `variables={"media_id":"<id>"}`, `doc_id=27130156389949648`; headers as in 2 plus `X-FB-Friendly-Name`, `X-CSRFToken`
+   (only when step 2 said ok), `X-FB-LSD`, `X-Requested-With: XMLHttpRequest`, `Referer: <post URL>` →
+   `data.xig_polaris_media.if_not_gated_logged_out` (Instagram's v1 media shape). An HTML answer counts as empty.
+4. Empty: a stated reason from step 2 is reported; a long (private) shortcode → `private`; else `GET /p/<shortcode>/` and the same
+   object in its `<script data-sjs>` JSON. A redirect to `/accounts/login` (Instagram's anonymous rate limit) → `login_required`.
+   Nothing found (or only the gated object) → `login_required`. HTTP 401/403/429 → `login_required`, 404/410 → `unavailable`.
+- Parsing (`Instagram.parse`): `carousel_media` items, or the post itself; also the older GraphQL shape
+  (`edge_sidecar_to_children`, `display_resources`, `video_url`). Video item = `video_versions` (the most pixels, first of
+  equals); picture item = `image_versions2.candidates` / `display_resources` (the most pixels). Title = first caption line
+  (≤ 100 chars), else "Post by @user", else the shortcode.
+- A post read once is kept **in memory for 30 min** (`TimedCache`, 16 posts), so `getPostInfo` and the download that follows
+  ask Instagram once.
+- Download (`DownloadService.downloadInstagramPost`, only without a section): a post **with pictures** → every item, in order,
+  straight from Instagram's CDN (https, `*.cdninstagram.com` / `*.fbcdn.net` only, `Referer: https://www.instagram.com/`);
+  pictures in `imageFormat`, videos as the MP4 Instagram serves (no other option). Files in the task folder named
+  `<caption-or-shortcode>_<n>.<ext>` (ASCII, caption ≤ 60 bytes, used when ≥ 3 characters survive, else the shortcode; `n` from
+  1, zero-padded to the item count's width). Progress `running` = items done + the current item's bytes; no ETA.
+  - JPG: the original file byte for byte (a non-JPEG picture is re-encoded at quality 95). PNG: lossless from the decoded picture.
+    WebP: **lossy, quality 90** (`WEBP_LOSSY` on Android 11+, `WEBP` below; lossless WebP of a JPEG would be several times its
+    size); a picture that already is WebP is kept. Converted pictures are turned upright by their EXIF orientation (Bitmap +
+    `android.media.ExifInterface`; `ImageFiles.orientation`) and carry no EXIF; a kept JPEG keeps its EXIF.
+  - A post with **videos only** → yt-dlp as before (all formats, qualities and sections).
+  - The extractor failing (any reason) → yt-dlp is tried; if yt-dlp then fails with `unsupported`, `unknown` or
+    `login_required` (e.g. "There is no video in this post"), the extractor's error is reported instead (`login_required`,
+    `private`, `unavailable`, `network`). A failure while downloading the items of a picture post is reported directly.
+- Result: `done` with `filePaths`/`mimeTypes` (all items); "keep a copy": pictures into `Pictures/Grabbit` (MediaStore Images;
+  Android 7–9: file copy, never overwriting), videos into `Movies/Grabbit`; one history entry with `files` and `thumbnail`; the
+  pop-up and the Grab page's Share use `shareFiles`; the "Download finished · N items" notification shares all items on tap and
+  on Share (`ACTION_SEND_MULTIPLE`). The Grab page: once `getPostInfo` says the post has pictures, the format choice becomes
+  JPG / PNG / WebP (per-grab, default from Settings), no quality chips, no section ("Posts with pictures are saved whole.").
+- Not verified live from the homelab (2026-12-13): Instagram answered the GraphQL query and the post page with its logged-out
+  HTML shell, no post data (datacenter IP; curl's TLS). On the phone, yt-dlp (also without TLS impersonation, so it skips step 3)
+  reads posts from the post page; the extractor does the same as fallback.
 
 ## Formats
 - mp4: prefer H.264/AAC in MP4 (plays everywhere, WhatsApp-friendly); merge to mp4.
@@ -139,8 +217,8 @@ skip yt-dlp when possible:
 
 ## Sections (Grab page only)
 - Dart: `VideoInfoSource` (`lib/video_info.dart`) is the only way the UI gets video info, so a different backend can replace
-  yt-dlp's `getInfo` without UI changes. The app uses `PreferWorkerInfoSource`: `getWorkerInfo` for TikTok links, `getInfo` otherwise
-  and whenever the Worker fails. The preview is a paused `video_player` (ExoPlayer) on `previewUrl`, seeked
+  yt-dlp's `getInfo` without UI changes. The app uses `PreferWorkerInfoSource`: `getWorkerInfo` for TikTok links, `getPostInfo` for Instagram
+  post links (kept only for posts with pictures), `getInfo` otherwise and whenever those fail. The preview is a paused `video_player` (ExoPlayer) on `previewUrl`, seeked
   (debounced 150 ms) to the handle being dragged; the thumbnail shows while it loads or if it fails.
   The slider works in whole seconds (the end may be the exact duration); minimum 1 s; a video needs ≥ 2 s and a known length.
 - Native download, first try: **own parallel HLS download** (`DownloadService.downloadSectionHls`, `HlsSection`, `Hls.kt`,
@@ -217,8 +295,8 @@ skip yt-dlp when possible:
 1. `ShareActivity.onCreate` (before the Flutter engine exists) and `onNewIntent`: take `EXTRA_TEXT`, extract the URL natively,
    read the default settings and call the service. The pop-up activity is the task's owner.
 2. Settings storage: Dart saves them with `shared_preferences` (`lib/store.dart`); native reads the same storage read-only
-   (`FlutterPrefs` in `Prefs.kt`): file `FlutterSharedPreferences`, keys `flutter.format` (String), `flutter.quality` (String),
-   `flutter.keepCopy` (Boolean). Unknown or missing values fall back to mp4 / best / false on both sides; audio formats use quality `best`.
+   (`FlutterPrefs.settings(context, url)` in `Prefs.kt`): the defaults of the link's kind, see "Defaults per kind".
+   Unknown or missing values fall back to mp4 / best / jpg / false on both sides; audio formats use quality `best`.
 3. Dart `shareMain` listens to the EventChannel, calls `getShareTask` and follows that task (progress, Cancel via `cancelDownload`).
    No URL → the Dart "couldn't find a link" message. Retry after an error → Dart `startDownload` (the pop-up then presents the new task).
 4. A second share while the pop-up is open: native starts the new download, the pop-up presents the new task and Dart gets `shareChanged`.
@@ -271,12 +349,13 @@ The service owns the result of every download:
   `hls-playlists`, `hls-download segments= bytes= workers=`, `hls-cut path=copy codec= videoFrames= audioFrames= bytes=`,
   `hls-section`, `hls-section-failed reason=…`, `ytdlp-section`, `ytdlp-download cachedInfo=`,
   `cut path=copy|transformer-trim|transformer|mp3 sectionMs= bytes=`, `cut-copy-failed reason=…`,
-  `task state= path= format= quality=`, `ytdlp-init` when yt-dlp/ffmpeg had to be unpacked first, `ytdlp-update-wait` when a
+  `task state= path= format= quality=`, `instagram-post items= images=`, `instagram-download items= images= format=`, `ytdlp-init` when yt-dlp/ffmpeg had to be unpacked first, `ytdlp-update-wait` when a
   yt-dlp run waited for a yt-dlp update) with durations in ms. Never links, titles or file names.
 - Extra PlatformException codes: `bad_args`, `file_missing`, `no_app`, `native_error`, `busy`.
 - keepCopy on Android 7–9 asks for WRITE_EXTERNAL_STORAGE. If denied, or if the copy fails, `done` arrives with `savedUri: null`
   and `copyError` set (not an error).
-- JVM unit tests for `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`, `ClipRange`, `Clips`, `InfoJson`, `Mp3Cutter`, `TikTok`,
+- JVM unit tests for `LinkKind` + `DownloadSettings.forKind`, `Instagram` (made-up fixtures in `src/test/resources/instagram/`)
+  + `ImageFiles` + `TimedCache`, `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`, `ClipRange`, `Clips`, `InfoJson`, `Mp3Cutter`, `TikTok`,
   `Hls`/`TsDemuxer`/`Adts`/`HlsTiming`/`HlsAssembler`/`HlsSection.plan`, `VideoTrim`/`AudioTrim`/`CopyCutter`/`Mp4Durations`/
   `Vp9Config`/`OpusConfig` (small ffmpeg-made TS/ADTS/MP4/WebM fixtures, results read back with media3's Mp4Extractor; `src/test/java/android/...` holds JVM stand-ins for TextUtils/Pair/SparseArray), `EtaEstimator`,
   `EtaSmoother`, `SizeEstimate`, `YtdlpProgress` (replays yt-dlp progress recorded on the homelab, `src/test/resources/progress/`),

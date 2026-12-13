@@ -1,1 +1,6 @@
 ## New in this release
+- Instagram posts with pictures: Grabbit now saves the pictures too (single pictures and carousels, all items of a post). Choose JPG (original), PNG or WebP; videos inside a post are saved as MP4.
+- Picture posts share all their files at once, show up in History as one entry with a thumbnail and the item count, and "Also save a copy" puts the pictures into Pictures/Grabbit.
+- Separate defaults per kind of link in Settings: YouTube, TikTok, Instagram reels and videos, Instagram posts (picture format) and other sites. Your current default is the starting value for all of them.
+- Sharing a link uses the default for its kind; the Grab page preselects it.
+- Clearer messages when Instagram wants a login or a post is private or gone.
