@@ -1,9 +1,12 @@
 package io.github.brandart1.grabbit
 
 import android.content.Context
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -23,14 +26,20 @@ import java.util.concurrent.TimeUnit
  * Cuts a section out of a finished download, on the device and without yt-dlp or
  * ffmpeg (which are going away):
  * - video, M4A: androidx.media3 Transformer with a ClippingConfiguration. A start
- *   after 0 makes the Transformer re-encode the video (H.264, AAC audio), so the cut
- *   is exact and not on the previous keyframe. Output is always MP4 (also for WebM).
+ *   after 0 makes the Transformer re-encode the video, so the cut is exact and not on
+ *   the previous keyframe. Output is always MP4 (also for WebM).
+ *   SDR H.264/H.265 MP4 ([TrimPlan]): trim optimization, i.e. only the frames from the
+ *   cut to the next keyframe are re-encoded (same codec) and the rest is copied; if that
+ *   fails, the full re-encode below runs instead.
+ *   Anything else: the whole section is re-encoded to H.264 (HDR tone-mapped to SDR).
  * - MP3: [Mp3Cutter] (Android has no MP3 encoder).
  */
 object Clipper {
     class ClipException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
     class CancelledException : Exception("cancelled")
+
+    private const val TAG = "GrabbitClipper"
 
     private val main = Handler(Looper.getMainLooper())
 
@@ -55,7 +64,20 @@ object Clipper {
                     output.outputStream().use { dst -> Mp3Cutter.cut(src, dst, range) }
                 }
             } else {
-                transform(context.applicationContext, input, output, range, audioOnly, cancelled, onProgress)
+                val app = context.applicationContext
+                val (mime, transfer) = if (audioOnly) null to null else probeVideo(input)
+                if (!audioOnly && TrimPlan.canOptimize(input.extension, mime, transfer)) {
+                    try {
+                        transform(app, input, output, range, false, cancelled, onProgress, keepVideoMime = mime)
+                    } catch (e: ClipException) {
+                        Log.w(TAG, "trim optimization failed, re-encoding the whole section", e)
+                        output.delete()
+                        onProgress(0)
+                        transform(app, input, output, range, false, cancelled, onProgress)
+                    }
+                } else {
+                    transform(app, input, output, range, audioOnly, cancelled, onProgress)
+                }
             }
             if (!output.isFile || output.length() == 0L) throw ClipException("The section came out empty")
         } catch (e: Throwable) {
@@ -92,7 +114,33 @@ object Clipper {
         }
     }
 
-    /** [range] null = the whole file. */
+    /** The MIME type and MediaFormat color transfer of [input]'s video track (null if unknown). */
+    private fun probeVideo(input: File): Pair<String?, Int?> = runCatching {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(input.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                if (!mime.startsWith("video/")) continue
+                val transfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER))
+                    format.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else null
+                return@runCatching mime to transfer
+            }
+            null to null
+        } finally {
+            extractor.release()
+        }
+    }.getOrElse {
+        Log.w(TAG, "could not read the video format", it)
+        null to null
+    }
+
+    /**
+     * [range] null = the whole file. [keepVideoMime]: trim optimization (see [TrimPlan]),
+     * video kept in this codec and HDR mode KEEP_HDR (any other mode or codec would make
+     * the Transformer abandon it); null = re-encode to H.264, HDR tone-mapped to SDR.
+     */
     @OptIn(UnstableApi::class)
     private fun transform(
         context: Context,
@@ -102,6 +150,7 @@ object Clipper {
         audioOnly: Boolean,
         cancelled: () -> Boolean,
         onProgress: (Int) -> Unit,
+        keepVideoMime: String? = null,
     ) {
         val finished = CountDownLatch(1)
         var failure: Throwable? = null
@@ -115,6 +164,10 @@ object Clipper {
                     .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     .addListener(object : Transformer.Listener {
                         override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                            if (keepVideoMime != null) {
+                                Log.i(TAG, "trim optimization result ${exportResult.optimizationResult}" +
+                                    " (${ExportResult.OPTIMIZATION_SUCCEEDED} = applied)")
+                            }
                             finished.countDown()
                         }
 
@@ -128,7 +181,8 @@ object Clipper {
                         }
                     })
                 // H.264 plays everywhere (also for WebM or VP9/AV1 "max" downloads).
-                if (!audioOnly) builder.setVideoMimeType(MimeTypes.VIDEO_H264)
+                if (!audioOnly) builder.setVideoMimeType(keepVideoMime ?: MimeTypes.VIDEO_H264)
+                if (keepVideoMime != null) builder.experimentalSetTrimOptimizationEnabled(true)
                 val t = builder.build()
                 val item = MediaItem.Builder()
                     .setUri(Uri.fromFile(input))
@@ -143,8 +197,12 @@ object Clipper {
                     .build()
                 val edited = EditedMediaItem.Builder(item).setRemoveVideo(audioOnly).build()
                 val composition = Composition.Builder(EditedMediaItemSequence.Builder(edited).build())
-                    // HDR "max" downloads: H.264 is written as SDR.
-                    .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+                    // HDR "max" downloads: H.264 is written as SDR. The optimized trim
+                    // (SDR input only) needs KEEP_HDR, which is then a no-op.
+                    .setHdrMode(
+                        if (keepVideoMime != null) Composition.HDR_MODE_KEEP_HDR
+                        else Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
+                    )
                     .build()
                 t.start(composition, output.absolutePath)
                 transformer = t
