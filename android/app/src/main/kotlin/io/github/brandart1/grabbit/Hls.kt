@@ -137,11 +137,17 @@ object TsDemuxer {
         if (ts.size < PACKET || ts.size % PACKET != 0) throw Hls.Unsupported("not whole TS packets")
         var pmtPid = -1
         var videoPid = -1
-        var pes: java.io.ByteArrayOutputStream? = null
+        // One growing buffer for the PES being collected, reused for every frame: a
+        // fresh 64 KB stream per frame plus its copies allocated ~12× the input
+        // (measured: 380 MB for 31 MB of 1080p60 TS), mostly arrays big enough for
+        // Android's large-object space, where every one is costly to allocate and free.
+        var buf = ByteArray(256 * 1024)
+        var len = 0
+        var open = false
         fun flush() {
-            val p = pes ?: return
-            pes = null
-            onUnit(parsePes(p.toByteArray()))
+            if (!open) return
+            open = false
+            onUnit(parsePes(buf, len))
         }
         var o = 0
         while (o < ts.size) {
@@ -159,9 +165,15 @@ object TsDemuxer {
                     pid == videoPid && videoPid >= 0 -> {
                         if (pusi) {
                             flush()
-                            pes = java.io.ByteArrayOutputStream(64 * 1024)
+                            open = true
+                            len = 0
                         }
-                        pes?.write(ts, p, end - p)
+                        if (open) {
+                            val n = end - p
+                            if (len + n > buf.size) buf = buf.copyOf(maxOf(buf.size * 2, len + n))
+                            System.arraycopy(ts, p, buf, len, n)
+                            len += n
+                        }
                     }
                 }
             }
@@ -207,14 +219,16 @@ object TsDemuxer {
         throw Hls.Unsupported("no H.264 stream" + (other?.let { " (stream type $it)" } ?: ""))
     }
 
-    private fun parsePes(b: ByteArray): AccessUnit {
-        if (b.size < 9 || b[0].toInt() != 0 || b[1].toInt() != 0 || b[2].toInt() != 1) throw Hls.Unsupported("bad PES")
+    /** The PES packet in the first [size] bytes of [b]; the access unit gets its own copy. */
+    private fun parsePes(b: ByteArray, size: Int): AccessUnit {
+        if (size < 9 || b[0].toInt() != 0 || b[1].toInt() != 0 || b[2].toInt() != 1) throw Hls.Unsupported("bad PES")
         val flags = b[7].toInt() and 0xC0
         val headerLength = b[8].toInt() and 0xFF
         if (flags and 0x80 == 0) throw Hls.Unsupported("PES without PTS")
         val pts = Hls.pesTimestamp(b, 9)
         val dts = if (flags == 0xC0) Hls.pesTimestamp(b, 14) else pts
-        val data = b.copyOfRange(9 + headerLength, b.size)
+        if (9 + headerLength > size) throw Hls.Unsupported("bad PES")
+        val data = b.copyOfRange(9 + headerLength, size)
         return AccessUnit(data, pts, dts, H264.hasIdr(data))
     }
 }
@@ -236,7 +250,22 @@ object H264 {
 
     fun types(b: ByteArray): List<Int> = nalStarts(b).filter { it < b.size }.map { b[it].toInt() and 0x1F }
 
-    fun hasIdr(b: ByteArray) = 5 in types(b)
+    /**
+     * Whether the access unit [b] is an IDR picture. Looks only at the NAL units up to
+     * the first slice (AUD, SPS, PPS and SEI come first), not through the picture data.
+     */
+    fun hasIdr(b: ByteArray): Boolean {
+        var i = 0
+        while (i + 3 < b.size) {
+            if (b[i].toInt() == 0 && b[i + 1].toInt() == 0 && b[i + 2].toInt() == 1) {
+                val type = b[i + 3].toInt() and 0x1F
+                if (type == 5) return true
+                if (type in 1..4) return false // the first slice of a non-IDR picture
+                i += 3
+            } else i++
+        }
+        return false
+    }
 
     /**
      * The first NAL unit of [type] (7 = SPS, 8 = PPS) with a 4-byte start code, as

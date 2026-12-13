@@ -146,6 +146,45 @@ class HlsTest {
         assertTrue(H264.nal(units[0].data, 7) != null)
     }
 
+    /**
+     * Regression (alpha.5 "Best" sections slower than "Max"): Best's HLS video is MPEG-TS,
+     * and the demuxer took a fresh 64 KB buffer per frame plus copies, ~12× the input
+     * in allocations (real 1080p60 segments: 380 MB for 31 MB), mostly arrays big
+     * enough for Android's large-object space. Now one buffer is reused: the allocations
+     * stay near one copy of the frames. (JVM allocation counter; skipped without it.)
+     */
+    @Test
+    fun demuxDoesNotAllocateABufferPerFrame() {
+        val allocated: () -> Long = runCatching {
+            val mx = Class.forName("java.lang.management.ManagementFactory").getMethod("getThreadMXBean").invoke(null)
+            val m = Class.forName("com.sun.management.ThreadMXBean").getMethod("getThreadAllocatedBytes", Long::class.javaPrimitiveType)
+            val id = Thread.currentThread().id
+            m.invoke(mx, id) as Long
+            ({ m.invoke(mx, id) as Long })
+        }.getOrNull() ?: return org.junit.Assume.assumeTrue(false)
+        val ts = resource("v0.ts")
+        var frames = 0
+        repeat(3) { TsDemuxer.demux(ts) { frames++ } } // warm up
+        frames = 0
+        val before = allocated()
+        repeat(20) { TsDemuxer.demux(ts) { frames++ } }
+        val perFrame = (allocated() - before) / frames
+        val bytesPerFrame = ts.size / 50
+        // Before: > 64 KB per frame for frames of ~300 bytes. Now: the frame's copy, the
+        // access unit and one reused buffer per segment (256 KB / 50 frames).
+        assertTrue("allocated $perFrame bytes per frame of ~$bytesPerFrame", perFrame < 16 * 1024)
+        assertEquals(50 * 20, frames)
+    }
+
+    @Test
+    fun idrDetectionStopsAtTheFirstSlice() {
+        // AUD, SEI, then a non-IDR slice whose data happens to contain "00 00 01 65".
+        val p = byteArrayOf(0, 0, 0, 1, 9, 0x30, 0, 0, 1, 6, 5, 1, 0, 0, 0, 1, 0x41, 9, 0, 0, 3, 0, 0, 1, 0x65)
+        assertFalse(H264.hasIdr(p))
+        assertTrue(H264.hasIdr(byteArrayOf(0, 0, 0, 1, 9, 0x10, 0, 0, 1, 6, 5, 0, 0, 1, 0x65, 1)))
+        assertFalse(H264.hasIdr(byteArrayOf(0, 0, 1)))
+    }
+
     @Test
     fun refusesNonTs() {
         try {

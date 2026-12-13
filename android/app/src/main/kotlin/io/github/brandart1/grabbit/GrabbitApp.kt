@@ -34,10 +34,12 @@ object Ytdl {
     @Synchronized
     fun ensureInit(context: Context) {
         if (ready) return
+        val t = Timing.now()
         val app = context.applicationContext
         YoutubeDL.getInstance().init(app)
         FFmpeg.getInstance().init(app)
         ready = true
+        Timing.log("ytdlp-init", t)
     }
 }
 
@@ -67,8 +69,15 @@ object YtdlpUpdate {
      * turned true first; otherwise the caller must call [downloadFinished].
      */
     fun downloadStarting(cancelled: () -> Boolean): Boolean {
+        val t = Timing.now()
+        var waited = false
         while (!cancelled()) {
-            if (lock.readLock().tryLock(250, TimeUnit.MILLISECONDS)) return true
+            if (lock.readLock().tryLock(250, TimeUnit.MILLISECONDS)) {
+                // A yt-dlp run that had to wait for an update: shows up in the timing log.
+                if (waited || Timing.ms(t) >= 250) Timing.log("ytdlp-update-wait", t)
+                return true
+            }
+            waited = true
         }
         return false
     }
