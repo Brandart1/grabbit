@@ -54,6 +54,9 @@ Broadcast stream of maps, one per state change / progress tick:
 ```
 {
   taskId: String,
+  job: "download" | "smallCopy",   // what the task is (missing = download)
+  url: String?,            // the link of a download (null for a smaller copy)
+  waiting: bool,           // state queued and behind MAX_PARALLEL earlier tasks (see "Queue")
   state: "queued" | "fetching" | "running" | "processing" | "clipping" | "converting" | "done" | "error" | "cancelled",
   progress: double,        // 0..100, -1 if unknown (running and clipping)
   etaSeconds: int,         // -1 if unknown
@@ -74,6 +77,8 @@ Broadcast stream of maps, one per state change / progress tick:
   errorMessage: String?    // raw last line(s) from yt-dlp, for a "details" expander
 }
 ```
+"queued" = registered, waiting for a slot of the worker pool (`waiting: true`) or about to start (`waiting: false`; Dart shows
+"Starting…").
 "fetching" = yt-dlp is starting and extracting the video info (before the first `[download]` line).
 "processing" = yt-dlp finished downloading, ffmpeg merging/converting.
 "clipping" = only for a section: the finished download is being cut (progress 0..100 when known), see "Sections".
@@ -362,12 +367,38 @@ skip yt-dlp when possible:
 4. A second share while the pop-up is open: native starts the new download, the pop-up presents the new task and Dart gets `shareChanged`.
    The earlier download keeps running; its result goes to History and a notification.
 
+## Queue
+- At most **2** downloads run at the same time (`DownloadQueue.MAX_PARALLEL`; Dart's `maxParallelDownloads` for the text): the
+  service's fixed worker pool of that size takes tasks in the order they were started (FIFO), smaller copies included. Why 2:
+  a yt-dlp run is a Python process plus ffmpeg and HLS sections already fetch 6 segments at once, so more would mostly make
+  each download slower and the phone hotter, while 2 still lets a short video shared after a long one start right away.
+  Every task is in state `queued` from `startDownload` / the share until a slot takes it (`waiting: true` when it is behind
+  2 earlier tasks). Cancel of a queued task ends it right away (`cancelled`); the pool then skips it.
+- Grab page: Grab stays enabled while a grab runs; the new grab is the one the page shows, the others are listed under the
+  status card ("Also in progress", from `AppState.activeDownloads`: every `job: download` event of an unfinished task, the
+  shown one left out) with title (or host), status, progress and a Cancel button (`cancelDownload`). The list includes
+  downloads from the share pop-up and restored ones (a new EventChannel listener gets every unfinished task replayed).
+- Share pop-up: a `waiting` download shows "Waiting for other downloads to finish…", a note that it can be closed, and
+  **Close** (`finish`; the download goes on, its result goes to History and a notification) next to Cancel. A second share
+  while the pop-up is open is queued like any other (`shareChanged` as before).
+- Foreground notification: one task → its title, status, progress, Cancel. Several → title "2 downloading, 3 waiting"
+  (`DownloadQueue.summary`), text and progress of the first working task, one line per task (Inbox style, 6 at most), and
+  **Cancel all**.
+- Persistence: the waiting and running downloads (not smaller copies) are written in order to SharedPreferences file `grabbit`,
+  key `queue` (`QueueStore`, JSON of `{id, url, format, quality, keepCopy, imageFormat, clipStartMs?, clipEndMs?}`, synchronous
+  commit) whenever one is added or ends. If the process is killed, the next activity start (MainActivity or the share
+  pop-up, before its own share; once per process: `DownloadService.restorePersisted`) queues them again with the same ids, in
+  order, from the start (their partial task folders are deleted). The service stays `START_NOT_STICKY`: Android 12+ may not
+  let a restarted service go back to the foreground from the background, so nothing resumes without the app being opened.
+  Restored tasks have no owner: their results go to History and a notification.
+
 ## Who presents the result
 The service owns the result of every download:
 - On success it writes the History entry itself (before the `done` event). Dart never writes history.
 - Each task has an owner: the activity that started it (`ShareActivity` for shared links, otherwise the activity whose Dart called `startDownload`).
   When the task ends, the owner "can present" if it is started (between `onStart` and `onStop`), not finishing, and still showing that task
-  (for the pop-up: no newer share took it over).
+  (for the pop-up: no newer share took it over; for MainActivity: it is the newest download, or the newest smaller copy, started
+  there — an earlier grab still queued or running when the next Grab starts is presented by a notification).
   - Can present → `notified: false`. The pop-up's Dart calls `shareFile` and `finish`; the Grab page shows its result card.
   - Cannot (Home pressed, screen off, newer share, activity destroyed) → `notified: true` and a notification in channel "Finished downloads":
     "Download finished" with a **Share** action (share sheet) and tap → opens the file (or the app if no player is installed);
