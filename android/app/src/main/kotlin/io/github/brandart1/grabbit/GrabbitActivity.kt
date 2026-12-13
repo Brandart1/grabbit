@@ -31,6 +31,9 @@ abstract class GrabbitActivity : FlutterActivity() {
     /** The share pop-up's link and download (see `getShareTask`); null in the full app. */
     protected open fun shareTask(): Map<String, Any?>? = null
 
+    /** MainActivity: a "Share smaller" request from a notification, taken once (`takeSmallCopyRequest`). */
+    protected open fun takeSmallCopyRequest(): Map<String, Any?>? = null
+
     /** Closes this activity (ShareActivity also removes its task). */
     protected open fun close() = finish()
 
@@ -96,6 +99,8 @@ abstract class GrabbitActivity : FlutterActivity() {
             when (call.method) {
                 "getShareTask" -> result.success(shareTask())
                 "startDownload" -> startDownload(call, result)
+                "startSmallCopy" -> startSmallCopy(call, result)
+                "takeSmallCopyRequest" -> result.success(takeSmallCopyRequest())
                 "getInfo" -> getInfo(call, result)
                 "getWorkerInfo" -> getWorkerInfo(call, result)
                 "getPostInfo" -> getPostInfo(call, result)
@@ -162,6 +167,18 @@ abstract class GrabbitActivity : FlutterActivity() {
             DownloadService.start(
                 this, url, format, quality, keepCopy, owner = this, clip = clip, imageFormat = imageFormat,
             )
+        onDownloadStarted(taskId)
+        result.success(taskId)
+    }
+
+    private fun startSmallCopy(call: MethodCall, result: MethodChannel.Result) {
+        val path = call.argument<String>("path") ?: return result.error("bad_args", "path missing", null)
+        val file = File(path)
+        if (!file.isFile || !Storage.isInDownloads(this, file)) {
+            return result.error("file_missing", "File no longer exists: $path", null)
+        }
+        val target = call.argument<Number>("targetBytes")?.toLong()?.takeIf { it > 0 } ?: SmallCopy.DEFAULT_TARGET_BYTES
+        val taskId = DownloadService.startSmallCopy(this, file, call.argument<String>("title"), target, owner = this)
         onDownloadStarted(taskId)
         result.success(taskId)
     }

@@ -60,6 +60,10 @@ class DownloadService : Service() {
         val clip: ClipRange?,
         /** Pictures of an Instagram post: jpg | png | webp. */
         val imageFormat: String = "jpg",
+        /** A "smaller copy" job instead of a download: the finished video to re-encode. */
+        val export: File? = null,
+        /** Target size of the smaller copy in bytes. */
+        val exportTarget: Long = SmallCopy.DEFAULT_TARGET_BYTES,
     ) {
         /** The activity whose Flutter UI started this download, while it exists. */
         val owner = WeakReference(owner)
@@ -123,6 +127,29 @@ class DownloadService : Service() {
                 UUID.randomUUID().toString(), url, format, quality, keepCopy, owner, clip,
                 DownloadSettings.imageFormatOf(imageFormat),
             )
+            return register(context, task)
+        }
+
+        /**
+         * Main thread. "Share a smaller copy" of the finished video [source] (see [SmallCopy]):
+         * runs like a download (events, cancel, owner/notified), but writes no history.
+         */
+        fun startSmallCopy(
+            context: Context,
+            source: File,
+            title: String?,
+            targetBytes: Long = SmallCopy.DEFAULT_TARGET_BYTES,
+            owner: GrabbitActivity? = null,
+        ): String {
+            val task = Task(
+                UUID.randomUUID().toString(), "", "mp4", "best", false, owner, null,
+                export = source, exportTarget = targetBytes,
+            )
+            task.title = title
+            return register(context, task)
+        }
+
+        private fun register(context: Context, task: Task): String {
             tasks[task.id] = task
             order.add(task.id)
             emit(task, force = true)
@@ -283,6 +310,7 @@ class DownloadService : Service() {
     // ---- download -------------------------------------------------------------------------
 
     private fun run(task: Task) {
+        if (task.export != null) return runSmallCopy(task, task.export)
         val started = Timing.now()
         val dir = File(Storage.downloadsDir(this), task.id)
         val meta = File(Storage.metaDir(this), task.id)
@@ -428,6 +456,89 @@ class DownloadService : Service() {
             if (!keepDir) dir.deleteRecursively()
             // On the main thread, like start(): no new task can slip in between the
             // emptiness check and stopSelf().
+            main.post { onTaskEnded() }
+        }
+    }
+
+    /**
+     * A "smaller copy" job: [source] re-encoded by [SmallCopyMaker] after [SmallCopy.plan]
+     * into `<name>_small.mp4` next to it (kept; made again only when missing or older
+     * than the source). A source that already fits is handed back as is. State
+     * `converting` with progress 0..100; result like a download's `done` (no history,
+     * no gallery copy); error code `export_failed` or `file_missing`.
+     */
+    private fun runSmallCopy(task: Task, source: File) {
+        val started = Timing.now()
+        var how = "none"
+        val out = SmallCopy.outputFor(source)
+        val part = File(source.parentFile, "${out.nameWithoutExtension}.part.mp4")
+        try {
+            if (task.cancelled) throw SmallCopyMaker.CancelledException()
+            if (!source.isFile || !Storage.isInDownloads(this, source)) {
+                throw java.io.FileNotFoundException("The video is no longer on this phone")
+            }
+            task.state = "converting"
+            task.progress = -1.0
+            task.eta = -1
+            emit(task, force = true)
+            updateNotification(force = true)
+            val result = if (SmallCopy.isCached(source, out)) {
+                how = "cached"
+                out
+            } else {
+                val plan = SmallCopy.plan(SmallCopy.probe(source), task.exportTarget)
+                if (!plan.reencode) {
+                    how = "original"
+                    source
+                } else {
+                    how = "transformer short=${plan.shortSide} videoBps=${plan.videoBps}"
+                    task.progress = 0.0
+                    emit(task, force = true)
+                    SmallCopyMaker.make(this, source, part, plan, { task.cancelled }) { p ->
+                        synchronized(task) {
+                            task.progress = p.toDouble()
+                            emit(task)
+                            updateNotification()
+                        }
+                    }
+                    if (task.cancelled) throw SmallCopyMaker.CancelledException()
+                    out.delete()
+                    if (!part.renameTo(out)) throw SmallCopyMaker.FailedException("Couldn't move the copy")
+                    out
+                }
+            }
+            task.state = "done"
+            task.progress = 100.0
+            task.eta = 0
+            finishTask(task)
+            val mimes = listOf("video/mp4")
+            val presented = task.owner.get()?.canPresent(task.id) == true
+            emit(task, force = true, filePath = result.absolutePath, mimeType = mimes[0],
+                files = listOf(result), mimeTypes = mimes, notified = !presented)
+            if (!presented) {
+                notifyDone(task, listOf(result), mimes, false, finishedText = "Smaller copy ready")
+                tellOwner(task)
+            }
+        } catch (e: Throwable) {
+            part.delete()
+            if (task.cancelled || e is SmallCopyMaker.CancelledException) {
+                reportCancelled(task)
+            } else {
+                Log.e(TAG, "smaller copy failed", e)
+                task.state = "error"
+                finishTask(task)
+                val presented = task.owner.get()?.canPresent(task.id) == true
+                val code = if (e is java.io.FileNotFoundException) "file_missing" else "export_failed"
+                emit(task, force = true, notified = !presented, errorCode = code,
+                    errorMessage = e.message ?: e.javaClass.simpleName)
+                if (!presented) {
+                    notifyFailed(task, "Couldn't make a smaller copy")
+                    tellOwner(task)
+                }
+            }
+        } finally {
+            Timing.log("small-copy", started, "state=${task.state} how=$how bytes=${out.takeIf { it.isFile }?.length() ?: 0}")
+            finishTask(task)
             main.post { onTaskEnded() }
         }
     }
@@ -1186,6 +1297,7 @@ class DownloadService : Service() {
             "queued" -> "Waiting…"
             "fetching" -> "Getting video info…"
             "processing" -> "Processing…"
+            "converting" -> if (task.progress > 0) "Making a smaller copy… ${task.progress.toInt()} %" else "Making a smaller copy…"
             "clipping" -> if (task.progress > 0) "Cutting… ${task.progress.toInt()} %" else "Cutting…"
             else -> {
                 val what = if (task.clip != null) "Downloading section" else "Downloading"
@@ -1193,7 +1305,7 @@ class DownloadService : Service() {
             }
         }
         val others = ids.size - 1
-        val indeterminate = (task.state != "running" && task.state != "clipping") || task.progress < 0
+        val indeterminate = task.state !in setOf("running", "clipping", "converting") || task.progress < 0
         val cancelIntent = PendingIntent.getService(
             this, task.id.hashCode(),
             Intent(this, DownloadService::class.java)
@@ -1224,7 +1336,9 @@ class DownloadService : Service() {
      * receiver in between, which Android 12+ blocks), with a read grant on the
      * FileProvider uri.
      */
-    private fun notifyDone(task: Task, files: List<File>, mimes: List<String>, copyFailed: Boolean) {
+    private fun notifyDone(
+        task: Task, files: List<File>, mimes: List<String>, copyFailed: Boolean, finishedText: String? = null,
+    ) {
         runCatching {
             val code = task.id.hashCode()
             val chooser = FileShare.chooser(this, files, mimes)
@@ -1237,7 +1351,8 @@ class DownloadService : Service() {
                     openAppIntent()
                 }
             val share = PendingIntent.getActivity(this, code, chooser, pendingFlags())
-            val finished = if (files.size > 1) "Download finished · ${files.size} items" else "Download finished"
+            val finished = finishedText
+                ?: if (files.size > 1) "Download finished · ${files.size} items" else "Download finished"
             val text =
                 if (copyFailed) "$finished. Couldn't save a copy to your gallery."
                 else finished
@@ -1249,16 +1364,26 @@ class DownloadService : Service() {
                 .setAutoCancel(true)
                 .setContentIntent(open)
                 .addAction(android.R.drawable.ic_menu_share, "Share", share)
+                .apply {
+                    // A finished video: "Smaller copy" opens the app, which makes it and shares it.
+                    if (finishedText == null && files.size == 1 && mimes[0].startsWith("video/")) {
+                        addAction(android.R.drawable.ic_menu_share, "Share smaller", PendingIntent.getActivity(
+                            this@DownloadService, code + 1,
+                            MainActivity.smallCopyIntent(this@DownloadService, files[0], task.title),
+                            pendingFlags(),
+                        ))
+                    }
+                }
                 .build()
             notificationManager.notify(code, notification)
         }.onFailure { Log.e(TAG, "result notification failed", it) }
     }
 
-    private fun notifyFailed(task: Task) {
+    private fun notifyFailed(task: Task, text: String = "Download failed") {
         val notification = NotificationCompat.Builder(this, RESULT_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_error)
             .setContentTitle(task.title ?: "Grabbit")
-            .setContentText("Download failed")
+            .setContentText(text)
             .setAutoCancel(true)
             .setContentIntent(openAppIntent())
             .build()
