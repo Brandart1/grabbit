@@ -150,7 +150,8 @@ class FormatsTest {
             val best = Formats.sectionArgs(f, "best", window)
             assertEquals(
                 listOf(
-                    "-f", "bv*[vcodec!=none]+ba[acodec!=none]/b[vcodec!=none]/bv*+ba/b",
+                    "-f", "bv*[protocol^=m3u8][vcodec!=none]+ba[protocol^=m3u8]/" +
+                        "bv*[vcodec!=none]+ba[acodec!=none]/b[vcodec!=none]/bv*+ba/b",
                     "-S", "vcodec:h264,res,fps,proto:m3u8,acodec:aac",
                     "--merge-output-format", "mp4",
                     "--download-sections", "*297.000-323.500",
@@ -158,7 +159,8 @@ class FormatsTest {
                 best,
             )
             assertEquals(
-                "bv*[vcodec!=none][height<=720]+ba[acodec!=none]/b[vcodec!=none][height<=720]/" +
+                "bv*[protocol^=m3u8][vcodec!=none][height<=720]+ba[protocol^=m3u8]/" +
+                    "bv*[vcodec!=none][height<=720]+ba[acodec!=none]/b[vcodec!=none][height<=720]/" +
                     "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
                 value(Formats.sectionArgs(f, "720", window), "-f"),
             )
@@ -180,11 +182,14 @@ class FormatsTest {
     }
 
     @Test
-    fun sectionArgs_audioSelectsLikeTheFullSectionDownload() {
+    fun sectionArgs_audioPrefersHlsThenSelectsLikeTheFullDownload() {
         for (f in listOf("m4a", "mp3")) for (q in qualities) {
+            val full = Formats.args(f, q, forSection = true)
+            val expected = full.toMutableList()
+            val i = expected.indexOf("-f")
+            expected[i + 1] = "ba[protocol^=m3u8]/" + full[i + 1]
             assertEquals(
-                Formats.args(f, q, forSection = true) +
-                    listOf("--download-sections", "*297.000-323.500"),
+                expected + listOf("--download-sections", "*297.000-323.500"),
                 Formats.sectionArgs(f, q, window),
             )
         }

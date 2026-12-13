@@ -95,10 +95,18 @@ object Formats {
      */
     fun sectionArgs(format: String, quality: String, window: ClipRange): List<String> {
         val cap = height(quality)?.let { "[height<=$it]" } ?: ""
+        // HLS first for video AND audio: ffmpeg reads a DASH (https) stream with one
+        // open-ended request, which YouTube throttles to about playback speed. Measured
+        // for a 4 min section of a 1 h video: DASH audio alone took 129 s, HLS audio
+        // 18 s; the whole section 134 s before, 26 s with HLS video + HLS audio.
         val select = when (format) {
-            "m4a", "mp3" -> args(format, quality, forSection = true)
+            "m4a", "mp3" -> args(format, quality, forSection = true).let { a ->
+                val i = a.indexOf("-f")
+                a.toMutableList().apply { this[i + 1] = "ba[protocol^=m3u8]/" + a[i + 1] }
+            }
             else -> listOf(
                 "-f",
+                "bv*[protocol^=m3u8][vcodec!=none]$cap+ba[protocol^=m3u8]/" +
                 "bv*[vcodec!=none]$cap+ba[acodec!=none]/b[vcodec!=none]$cap/" +
                     (if (cap.isEmpty()) "bv*+ba/b" else "bv*$cap+ba/b$cap/bv*+ba/b"),
                 "-S",
