@@ -121,11 +121,30 @@ skip yt-dlp when possible:
   and whenever the Worker fails. The preview is a paused `video_player` (ExoPlayer) on `previewUrl`, seeked
   (debounced 150 ms) to the handle being dragged; the thumbnail shows while it loads or if it fails.
   The slider works in whole seconds (the end may be the exact duration); minimum 1 s; a video needs ≥ 2 s and a known length.
-- Native (`DownloadService.cutSection`, `Clipper.kt`): the file is downloaded as usual (MP3: constant bitrate 192K, or 96K for
-  `smallest`), then cut without yt-dlp/ffmpeg, the full file deleted and replaced by the section:
-  - video (mp4, webm, mkv fallback) → androidx.media3 Transformer with a `ClippingConfiguration`; video is re-encoded to
+- Native download (`DownloadService.downloadSection`, `Sections.kt`, `Formats.sectionArgs`): yt-dlp downloads **only the
+  section plus 3 s before and after** (start clamped to 0; an end past the video's end is harmless) with
+  `--download-sections "*a-b"`. ffmpeg (7.1, bundled) fetches just those byte ranges and copies the streams; it starts at the
+  keyframe before `a` and, in MP4, hides that pre-roll with an edit list, so time 0 of the file is exactly `a`
+  (verified frame- and sample-exact against full downloads; media3's Mp4Extractor applies the edit list the same way).
+  The cut range is therefore shifted by `a`. Format choice for video sections (mp4 and webm): H.264 first up to the quality
+  (YouTube has it up to 1080p; "max" stays resolution first), **HLS video preferred** (YouTube throttles ffmpeg's single
+  open-ended request for a DASH file to ~1.8× playback speed; HLS is fetched per segment), AAC audio, merged to MP4.
+  MP3: constant bitrate 192K, or 96K for `smallest`.
+  Falls back to the **full download** (as before) when the section download fails or a video section is not MP4
+  (WebM/Matroska has no edit list, so its start would be early by up to a GOP). Errors the full download would hit too
+  (`private`, `unavailable`, `login_required`, `network`, `storage`) and cancel are reported directly. TikTok via the
+  Worker always downloads the whole (small) file.
+- Cut (`DownloadService.cutSection`, `Clipper.kt`), without yt-dlp/ffmpeg; the downloaded file is deleted and replaced by
+  the section:
+  - SDR H.264/H.265 in MP4 (`TrimPlan`) → Transformer **trim optimization**
+    (`experimentalSetTrimOptimizationEnabled(true)`, same video codec, `HDR_MODE_KEEP_HDR`, no effects): only the frames from
+    the cut to the next keyframe are re-encoded, the rest is copied; still exact. If it fails, the full re-encode below runs.
+    Transformer itself falls back to a full re-encode (same codec) when the keyframes don't allow it (e.g. no keyframe
+    before the end). H.265 sections therefore stay H.265.
+  - other video (VP9/AV1 "max" or webm, mkv fallback, HDR) → Transformer with a `ClippingConfiguration`; video re-encoded to
     H.264 (HDR tone-mapped to SDR), audio to AAC, in **MP4**. A start after 0 always re-encodes, so the cut is exact.
     **WebM sections are therefore MP4** (the Grab page says so; history `format` is `mp4`).
+- Progress: state `running` during the section download (UI: "Downloading section…"), then `clipping` ("Cutting…").
   - m4a → Transformer, audio only, AAC in M4A.
   - mp3 → `Mp3Cutter` (frame copy, no re-encode; within half a frame ≈ 13 ms; Xing/Info frame dropped, ID3 tags kept).
 - File name: the download's name plus the range, e.g. `Title_id_0m42s-1m10s.mp4` (`Clips.fileName`).
