@@ -70,8 +70,16 @@ class DownloadService : Service() {
         /** The running HTTP calls of the TikTok (Worker) and HLS paths, so cancel can abort them. */
         val calls: MutableSet<okhttp3.Call> = ConcurrentHashMap.newKeySet()
         var lastEmit = 0L
-        /** Steadies yt-dlp's ETA ([EtaSmoother]). */
+        /** Steadies yt-dlp's ETA ([EtaSmoother]); for its section downloads (ffmpeg). */
         val etaSmoother = EtaSmoother()
+        /**
+         * A full yt-dlp download: progress over all its files ([YtdlpProgress]), set up
+         * from [sizesFile] at its first progress line; reset for every yt-dlp run.
+         */
+        var full: YtdlpProgress? = null
+        var sizesFile: File? = null
+        var fullEta = YtdlpProgress.etaEstimator()
+        var fullPercent = MonotonicPercent()
         /** Which download path delivered the file, for the timing log. */
         @Volatile var path = "none"
 
@@ -767,6 +775,12 @@ class DownloadService : Service() {
         window: ClipRange? = null, info: File? = null,
     ) {
         val request = YoutubeDLRequest(task.url)
+        synchronized(task) {
+            task.full = null
+            task.fullEta = YtdlpProgress.etaEstimator()
+            task.fullPercent = MonotonicPercent()
+            task.sizesFile = if (window == null) File(titleFile.parentFile, "sizes.txt").also { it.delete() } else null
+        }
         // yt-dlp then skips the extraction (the link it also gets is ignored).
         if (info != null) request.addCommands(listOf("--load-info-json", info.absolutePath))
         request.addCommands(
@@ -789,7 +803,13 @@ class DownloadService : Service() {
                 "--print-to-file", "before_dl:%(title)s", titleFile.absolutePath,
                 "--print-to-file", "after_move:%(filepath)s", pathFile.absolutePath,
             ) + if (window != null) Formats.sectionArgs(task.format, task.quality, window)
-            else Formats.args(task.format, task.quality, mkvFallback, forSection = task.clip != null)
+            else Formats.args(task.format, task.quality, mkvFallback, forSection = task.clip != null) + listOf(
+                // Raw byte counts and the sizes of all requested formats: progress and
+                // ETA over the whole download ([YtdlpProgress]), not per file.
+                "--newline",
+                "--progress-template", YtdlpProgress.TEMPLATE,
+                "--print-to-file", YtdlpProgress.SIZES_PRINT, task.sizesFile!!.absolutePath,
+            )
         )
         if (!YtdlpUpdate.downloadStarting { task.cancelled }) throw YoutubeDL.CanceledException()
         try {
@@ -830,7 +850,19 @@ class DownloadService : Service() {
                 task.state = "processing"
             trimmed.startsWith("[download]") -> task.state = "running"
         }
-        if (task.state == "running") {
+        val line = if (task.state == "running") YtdlpProgress.parse(trimmed) else null
+        if (line != null || task.state == "running" && task.full != null) {
+            // A full download (see download()): bytes over all files.
+            if (line != null) {
+                val full = task.full ?: YtdlpProgress(
+                    runCatching { task.sizesFile?.takeIf { it.isFile }?.readText() }.getOrNull()
+                        ?.let(YtdlpProgress::expectedSizes) ?: emptyMap()
+                ).also { task.full = it }
+                val (done, total) = full.update(line)
+                task.progress = task.fullPercent.update(done, total).takeIf { total > 0 } ?: -1.0
+                task.eta = task.fullEta.update(SystemClock.elapsedRealtime(), done, total)
+            }
+        } else if (task.state == "running") {
             val p = if (progress in 0f..100f) progress.toDouble() else -1.0
             // A new stream (yt-dlp counts 0→100 per stream) or a new phase: start over.
             if (previous != "running" || p >= 0 && task.progress >= 0 && p + 5 < task.progress) {
