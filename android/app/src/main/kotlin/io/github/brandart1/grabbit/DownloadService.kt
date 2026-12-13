@@ -256,6 +256,9 @@ class DownloadService : Service() {
                     "job" to if (task.export != null) "smallCopy" else "download",
                     "url" to task.url.ifEmpty { null },
                     "state" to state,
+                    // Queued behind MAX_PARALLEL earlier tasks (the pool is FIFO), so it
+                    // really waits; a queued task with a free slot starts in a moment.
+                    "waiting" to (state == "queued" && order.indexOf(task.id) >= DownloadQueue.MAX_PARALLEL),
                     "progress" to task.progress,
                     "etaSeconds" to task.eta,
                     "title" to task.title,
