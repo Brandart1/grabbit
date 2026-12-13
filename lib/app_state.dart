@@ -50,7 +50,6 @@ class AppState extends ChangeNotifier {
   List<DownloadEvent> get activeDownloads => List.unmodifiable(_active.values);
 
   void _track(DownloadEvent e) {
-    if (!e.isDownload) return;
     final known = _active.containsKey(e.taskId);
     if (e.isFinished) {
       if (_active.remove(e.taskId) != null) notifyListeners();
@@ -61,7 +60,7 @@ class AppState extends ChangeNotifier {
     _active[e.taskId] = e.title == null && old?.title != null
         ? DownloadEvent(
             taskId: e.taskId, state: e.state, progress: e.progress, etaSeconds: e.etaSeconds,
-            title: old!.title, url: e.url ?? old.url, job: e.job, waiting: e.waiting)
+            title: old!.title, url: e.url ?? old.url, waiting: e.waiting)
         : e;
     // Progress ticks are frequent; rebuild on state changes and progress alike, but only
     // when something visible changed.

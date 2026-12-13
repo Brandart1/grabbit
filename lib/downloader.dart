@@ -13,9 +13,6 @@ enum DownloadState {
 
   /// Cutting the chosen section out of the downloaded file (progress 0..100).
   clipping,
-
-  /// Making a smaller copy of a finished video (progress 0..100).
-  converting,
   done,
   error,
   cancelled;
@@ -44,28 +41,16 @@ class DownloadEvent {
     this.errorCode,
     this.errorMessage,
     this.url,
-    this.job = 'download',
     this.waiting = false,
-    this.overTarget = false,
-    this.expectedBytes = 0,
   });
-
-  /// Smaller copy fetched again: even the smallest sensible version is bigger than the
-  /// target (a long video); [expectedBytes] is its estimated size.
-  final bool overTarget;
-  final int expectedBytes;
 
   /// Queued behind other downloads (all slots busy), not just about to start.
   final bool waiting;
 
   final String taskId;
 
-  /// The link being downloaded (null for a smaller copy and from older events).
+  /// The link being downloaded (null in older events).
   final String? url;
-
-  /// `download` or `smallCopy`.
-  final String job;
-  bool get isDownload => job == 'download';
 
   bool get isFinished =>
       state == DownloadState.done || state == DownloadState.error || state == DownloadState.cancelled;
@@ -107,10 +92,7 @@ class DownloadEvent {
         errorCode: m['errorCode'] as String?,
         errorMessage: m['errorMessage'] as String?,
         url: m['url'] as String?,
-        job: (m['job'] as String?) ?? 'download',
         waiting: (m['waiting'] as bool?) ?? false,
-        overTarget: (m['overTarget'] as bool?) ?? false,
-        expectedBytes: (m['expectedBytes'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -169,17 +151,6 @@ abstract class Downloader {
   });
   Future<void> cancelDownload(String taskId);
 
-  /// "Share a smaller copy" of the finished video at [path] (H.264/AAC MP4 that fits
-  /// about 100 MB, made by the native service). Returns a task id; its events end
-  /// with `done` (the copy in `filePath`) like a download's.
-  Future<String> startSmallCopy(String path, {String? title});
-
-  /// A "Share smaller" tap in a finished-download notification that opened the app:
-  /// `{path, title}`, taken once; null if there is none.
-  Future<Map<String, String?>?> takeSmallCopyRequest();
-
-  /// Called when such a tap reaches the app while it is open.
-  set onSmallCopyRequested(void Function()? callback);
   Future<void> shareFile(String path, String mimeType);
 
   /// Several files in one share sheet (ACTION_SEND_MULTIPLE).
@@ -223,14 +194,12 @@ class ChannelDownloader implements Downloader {
       .map((e) => DownloadEvent.fromMap(e as Map));
 
   void Function()? _onShareChanged;
-  void Function()? _onSmallCopyRequested;
 
   void _listenToNative() {
-    _method.setMethodCallHandler(_onShareChanged == null && _onSmallCopyRequested == null
+    _method.setMethodCallHandler(_onShareChanged == null
         ? null
         : (call) async {
             if (call.method == 'shareChanged') _onShareChanged?.call();
-            if (call.method == 'smallCopyRequested') _onSmallCopyRequested?.call();
           });
   }
 
@@ -242,23 +211,6 @@ class ChannelDownloader implements Downloader {
   set onShareChanged(void Function()? callback) {
     _onShareChanged = callback;
     _listenToNative();
-  }
-
-  @override
-  set onSmallCopyRequested(void Function()? callback) {
-    _onSmallCopyRequested = callback;
-    _listenToNative();
-  }
-
-  @override
-  Future<String> startSmallCopy(String path, {String? title}) async =>
-      (await _method.invokeMethod<String>('startSmallCopy', {'path': path, 'title': title}))!;
-
-  @override
-  Future<Map<String, String?>?> takeSmallCopyRequest() async {
-    final m = await _method.invokeMapMethod<String, dynamic>('takeSmallCopyRequest');
-    if (m == null || m['path'] is! String) return null;
-    return {'path': m['path'] as String, 'title': m['title'] as String?};
   }
 
   @override

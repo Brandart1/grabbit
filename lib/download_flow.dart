@@ -276,7 +276,6 @@ String queueStatusText(DownloadEvent e) {
     DownloadState.fetching => 'Getting video info…',
     DownloadState.processing => 'Processing…',
     DownloadState.clipping => 'Cutting$pct',
-    DownloadState.converting => 'Making a smaller copy$pct',
     _ => 'Downloading$pct',
   };
 }

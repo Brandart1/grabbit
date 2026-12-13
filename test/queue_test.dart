@@ -13,16 +13,15 @@ import 'fakes.dart';
 import 'helpers.dart';
 
 void main() {
-  test('events carry the link, the job and whether they wait', () {
+  test('events carry the link and whether they wait', () {
     final e = DownloadEvent.fromMap(
-        {'taskId': 'a', 'state': 'queued', 'url': 'https://youtu.be/x', 'job': 'download', 'waiting': true});
+        {'taskId': 'a', 'state': 'queued', 'url': 'https://youtu.be/x', 'waiting': true});
     expect(e.url, 'https://youtu.be/x');
-    expect(e.isDownload, isTrue);
     expect(e.waiting, isTrue);
-    final old = DownloadEvent.fromMap({'taskId': 'b', 'state': 'converting'});
-    expect(old.isDownload, isTrue, reason: 'older events are downloads');
-    expect(old.state, DownloadState.converting);
-    expect(DownloadEvent.fromMap({'taskId': 'c', 'state': 'done', 'job': 'smallCopy'}).isDownload, isFalse);
+    // Fields of removed features (alpha.7/8 "job", "overTarget") are ignored.
+    final old = DownloadEvent.fromMap({'taskId': 'b', 'state': 'running', 'job': 'download', 'overTarget': true});
+    expect(old.state, DownloadState.running);
+    expect(old.waiting, isFalse);
   });
 
   group('Grab page', () {
@@ -75,9 +74,7 @@ void main() {
       d.controller
         ..add(const DownloadEvent(taskId: 'a', state: DownloadState.running, progress: 10, url: 'https://youtu.be/a'))
         ..add(const DownloadEvent(taskId: 'b', state: DownloadState.fetching, url: 'https://www.tiktok.com/@x/video/1'))
-        ..add(const DownloadEvent(taskId: 'c', state: DownloadState.queued, url: 'https://youtu.be/c', waiting: true))
-        // A smaller copy is not a download.
-        ..add(const DownloadEvent(taskId: 's', state: DownloadState.converting, job: 'smallCopy'));
+        ..add(const DownloadEvent(taskId: 'c', state: DownloadState.queued, url: 'https://youtu.be/c', waiting: true));
       await tester.pump();
       expect(state.activeDownloads.map((e) => e.taskId), ['a', 'b', 'c']);
       await showOnGrabPage(tester, queue);

@@ -15,7 +15,6 @@ import 'download_flow.dart';
 import 'downloader.dart';
 import 'models.dart';
 import 'size_hint.dart';
-import 'small_copy.dart';
 import 'theme.dart';
 import 'update_check.dart';
 import 'update_service.dart';
@@ -73,7 +72,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    widget.state.downloader.onSmallCopyRequested = null;
     super.dispose();
   }
 
@@ -82,19 +80,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     widget.state.autoUpdateYtDlp();
-    // "Share smaller" in a finished-download notification opens the app on this.
-    widget.state.downloader.onSmallCopyRequested = _takeSmallCopyRequest;
-    WidgetsBinding.instance.addPostFrameCallback((_) => _takeSmallCopyRequest());
-  }
-
-  Future<void> _takeSmallCopyRequest() async {
-    Map<String, String?>? r;
-    try {
-      r = await widget.state.downloader.takeSmallCopyRequest();
-    } catch (_) {}
-    final path = r?['path'];
-    if (r == null || path == null || !mounted) return;
-    await shareSmallerCopy(context, widget.state.downloader, path: path, title: r['title']);
   }
 
   @override
@@ -715,13 +700,6 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
                     icon: const Icon(Icons.play_arrow),
                     label: const Text('Open'),
                   ),
-                if (r.canShrink)
-                  OutlinedButton.icon(
-                    key: const Key('grab-small-copy'),
-                    onPressed: () => shareSmallerCopy(context, widget.state.downloader, path: r.path, title: r.title),
-                    icon: const Icon(Icons.compress),
-                    label: const Text('Share smaller'),
-                  ),
               ]),
             ]),
           ),
@@ -823,30 +801,11 @@ class _HistoryPageState extends State<HistoryPage> {
                 isThreeLine: !ok,
                 // A post with several files: opening it shares them all.
                 onTap: ok ? () => e.isMulti ? shareEntry(d, e) : d.openFile(e.path, e.mimeType) : null,
-                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                  IconButton(
-                    tooltip: 'Share',
-                    icon: const Icon(Icons.share),
-                    onPressed: ok ? () => shareEntry(d, e) : null,
-                  ),
-                  if (e.canShrink)
-                    PopupMenuButton<String>(
-                      key: Key('history-more-${e.path}'),
-                      tooltip: 'More',
-                      enabled: ok,
-                      onSelected: (_) => shareSmallerCopy(context, d, path: e.path, title: e.title),
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(
-                          value: 'small',
-                          child: ListTile(
-                            leading: Icon(Icons.compress),
-                            title: Text('Share a smaller copy'),
-                            subtitle: Text('For messaging, up to about 100 MB'),
-                          ),
-                        ),
-                      ],
-                    ),
-                ]),
+                trailing: IconButton(
+                  tooltip: 'Share',
+                  icon: const Icon(Icons.share),
+                  onPressed: ok ? () => shareEntry(d, e) : null,
+                ),
               ),
             );
           },
