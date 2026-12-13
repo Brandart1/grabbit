@@ -125,6 +125,8 @@ dependencies {
     // Own HLS section downloader: MP4 writer and SPS parsing (both already come with the Transformer).
     implementation("androidx.media3:media3-muxer:$media3")
     implementation("androidx.media3:media3-container:$media3")
+    // Copy cuts: media3's MP4/fMP4/Matroska extractors read the downloaded file (also from the Transformer).
+    implementation("androidx.media3:media3-extractor:$media3")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 
     // JVM unit tests (src/test): ./gradlew :app:testDebugUnitTest
