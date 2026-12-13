@@ -43,9 +43,25 @@ class DownloadEvent {
     this.notified = false,
     this.errorCode,
     this.errorMessage,
+    this.url,
+    this.job = 'download',
+    this.waiting = false,
   });
 
+  /// Queued behind other downloads (all slots busy), not just about to start.
+  final bool waiting;
+
   final String taskId;
+
+  /// The link being downloaded (null for a smaller copy and from older events).
+  final String? url;
+
+  /// `download` or `smallCopy`.
+  final String job;
+  bool get isDownload => job == 'download';
+
+  bool get isFinished =>
+      state == DownloadState.done || state == DownloadState.error || state == DownloadState.cancelled;
   final DownloadState state;
   final double progress; // 0..100, -1 unknown
   final int etaSeconds; // -1 unknown
@@ -83,6 +99,9 @@ class DownloadEvent {
         notified: (m['notified'] as bool?) ?? false,
         errorCode: m['errorCode'] as String?,
         errorMessage: m['errorMessage'] as String?,
+        url: m['url'] as String?,
+        job: (m['job'] as String?) ?? 'download',
+        waiting: (m['waiting'] as bool?) ?? false,
       );
 }
 

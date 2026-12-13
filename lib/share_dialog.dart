@@ -259,11 +259,23 @@ class _ShareDialogState extends State<ShareDialog> {
       LinearProgressIndicator(value: indeterminate ? null : (flow.progress / 100).clamp(0, 1)),
       const SizedBox(height: 8),
       Text(flow.statusText, style: t.textTheme.bodySmall),
+      if (flow.isQueued) ...[
+        const SizedBox(height: 8),
+        Text(
+          "It's in the queue. You can close this: Grabbit downloads it in the background, "
+          'saves it to History and lets you know when it\'s done.',
+          key: const Key('share-queued'),
+          style: t.textTheme.bodySmall,
+        ),
+      ],
       const SizedBox(height: 12),
-      Align(
-        alignment: Alignment.centerRight,
-        child: TextButton(onPressed: _cancel, child: const Text('Cancel')),
-      ),
+      Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+        if (flow.isQueued) ...[
+          TextButton(onPressed: widget.downloader.finish, child: const Text('Close')),
+          const SizedBox(width: 8),
+        ],
+        TextButton(onPressed: _cancel, child: const Text('Cancel')),
+      ]),
     ]);
   }
 }

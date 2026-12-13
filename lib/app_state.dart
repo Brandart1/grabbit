@@ -26,6 +26,7 @@ class AppState extends ChangeNotifier {
     // history by the time its "done" event arrives.
     _sub = downloader.events.listen((e) {
       if (e.state == DownloadState.done) reloadHistory();
+      _track(e);
     }, onError: (Object _) {});
   }
 
@@ -41,6 +42,33 @@ class AppState extends ChangeNotifier {
   AppSettings settings;
   List<HistoryEntry> history = const [];
   StreamSubscription<DownloadEvent>? _sub;
+
+  /// Downloads that are waiting or running (the queue), oldest first, with their
+  /// newest event. A new listener gets every unfinished task replayed by the native
+  /// side, so this is complete from the start (also for the share pop-up's downloads).
+  final Map<String, DownloadEvent> _active = {};
+  List<DownloadEvent> get activeDownloads => List.unmodifiable(_active.values);
+
+  void _track(DownloadEvent e) {
+    if (!e.isDownload) return;
+    final known = _active.containsKey(e.taskId);
+    if (e.isFinished) {
+      if (_active.remove(e.taskId) != null) notifyListeners();
+      return;
+    }
+    final old = _active[e.taskId];
+    // Keep the title once known (events before it have none).
+    _active[e.taskId] = e.title == null && old?.title != null
+        ? DownloadEvent(
+            taskId: e.taskId, state: e.state, progress: e.progress, etaSeconds: e.etaSeconds,
+            title: old!.title, url: e.url ?? old.url, job: e.job, waiting: e.waiting)
+        : e;
+    // Progress ticks are frequent; rebuild on state changes and progress alike, but only
+    // when something visible changed.
+    if (!known || old?.state != e.state || old?.progress.round() != e.progress.round() || old?.title != e.title) {
+      notifyListeners();
+    }
+  }
 
   @override
   void dispose() {

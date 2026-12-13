@@ -202,12 +202,11 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
     final st = widget.state;
     if (!st.settings.clipboardCheck) return;
     _clipboardPending = false;
-    if (_flow.isRunning) return;
     if (!await st.clipboard.hasText()) return;
     final text = await st.clipboard.readText();
     if (!mounted) return;
     final url = clipboardOffer(text, last: st.store.lastClipboardLink, current: extractUrl(_controller.text));
-    if (url == null || _flow.isRunning) return;
+    if (url == null) return;
     unawaited(st.store.setLastClipboardLink(url));
     setState(() => _offer = url);
   }
@@ -313,13 +312,12 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
       builder: (context, _) => ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          if (_offer != null && !_flow.isRunning) ...[
+          if (_offer != null) ...[
             _offerBanner(context, _offer!),
             const SizedBox(height: 12),
           ],
           TextField(
             controller: _controller,
-            enabled: !_flow.isRunning,
             keyboardType: TextInputType.url,
             decoration: InputDecoration(
               labelText: 'Paste a video link',
@@ -329,7 +327,7 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
               suffixIcon: IconButton(
                 tooltip: 'Clear',
                 icon: const Icon(Icons.clear),
-                onPressed: _flow.isRunning ? null : _controller.clear,
+                onPressed: _controller.clear,
               ),
             ),
             onSubmitted: (_) => _grab(),
@@ -345,13 +343,68 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
           ..._sizeHint(context),
           const SizedBox(height: 16),
           FilledButton.icon(
-            onPressed: _flow.isRunning ? null : _grab,
+            // Also while a grab runs: the next one waits in the queue.
+            onPressed: _grab,
             icon: const Icon(Icons.download),
             label: const Text('Grab'),
           ),
           const SizedBox(height: 24),
           _status(context),
+          ListenableBuilder(listenable: widget.state, builder: (context, _) => _queue(context)),
         ],
+      ),
+    );
+  }
+
+  /// The other waiting and running downloads (the one above is not repeated), each
+  /// with its progress and Cancel. Empty when there are none.
+  Widget _queue(BuildContext context) {
+    final t = Theme.of(context);
+    final others = widget.state.activeDownloads.where((e) => e.taskId != _flow.taskId).toList();
+    if (others.isEmpty) return const SizedBox.shrink();
+    final waiting = others.where((e) => e.state == DownloadState.queued && e.waiting).length;
+    return Padding(
+      padding: const EdgeInsets.only(top: 16),
+      child: Card(
+        key: const Key('queue-list'),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+              child: Text(others.length == 1 ? 'Also in progress' : 'Also in progress (${others.length})',
+                  style: t.textTheme.titleSmall),
+            ),
+            if (waiting > 0)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 16, 4),
+                child: Text('Grabbit downloads $maxParallelDownloads at a time; the others wait their turn.',
+                    style: t.textTheme.bodySmall),
+              ),
+            for (final e in others)
+              ListTile(
+                key: Key('queue-${e.taskId}'),
+                title: Text(e.title ?? hostOf(e.url ?? ''), maxLines: 1, overflow: TextOverflow.ellipsis),
+                subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  const SizedBox(height: 4),
+                  LinearProgressIndicator(
+                    value: e.state == DownloadState.queued
+                        ? 0
+                        : e.progress < 0
+                            ? null
+                            : (e.progress / 100).clamp(0, 1),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(queueStatusText(e)),
+                ]),
+                trailing: IconButton(
+                  tooltip: 'Cancel',
+                  icon: const Icon(Icons.close),
+                  onPressed: () => widget.state.downloader.cancelDownload(e.taskId),
+                ),
+              ),
+          ]),
+        ),
       ),
     );
   }
@@ -398,7 +451,6 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
   Widget _formatPicker(BuildContext context) {
     final t = Theme.of(context);
     final c = _choice;
-    final busy = _flow.isRunning;
     if (_imagePost) {
       return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text('Picture format', style: t.textTheme.labelLarge),
@@ -411,7 +463,7 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
               ButtonSegment(value: f, icon: const Icon(Icons.image_outlined), label: Text(f.short)),
           ],
           selected: {c.imageFormat},
-          onSelectionChanged: busy ? null : (s) => setState(() => _imageFormat = s.first),
+          onSelectionChanged: (s) => setState(() => _imageFormat = s.first),
         ),
         const SizedBox(height: 4),
         Text(
@@ -438,7 +490,7 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
             ),
         ],
         selected: {c.format},
-        onSelectionChanged: busy ? null : (s) => setState(() => _format = s.first),
+        onSelectionChanged: (s) => setState(() => _format = s.first),
       ),
       if (!c.format.isAudio) ...[
         const SizedBox(height: 12),
@@ -449,7 +501,7 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
             ChoiceChip(
               label: Text(q.label),
               selected: c.quality == q,
-              onSelected: busy ? null : (_) => setState(() => _quality = q),
+              onSelected: (_) => setState(() => _quality = q),
             ),
         ]),
       ],
@@ -488,7 +540,7 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
           ),
           TextButton(
             key: const Key('grab-use-best'),
-            onPressed: _flow.isRunning ? null : () => setState(() => _quality = Quality.best),
+            onPressed: () => setState(() => _quality = Quality.best),
             child: const Text('Use Best'),
           ),
         ]),
@@ -547,7 +599,6 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
 
   Widget _partPicker(BuildContext context) {
     final t = Theme.of(context);
-    final busy = _flow.isRunning;
     final can = _canSection;
     final section = _section && can;
     String? note;
@@ -578,9 +629,7 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
           ),
         ],
         selected: {section},
-        onSelectionChanged: busy
-            ? null
-            : (s) => setState(() {
+        onSelectionChanged: (s) => setState(() {
                   _section = s.first;
                   if (_section) _range ??= ClipRange(0, _info!.durationMs!);
                 }),
@@ -595,7 +644,7 @@ class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
           info: _info!,
           value: _range!,
           previews: widget.state.previews,
-          enabled: !busy,
+          enabled: true,
           onChanged: (r) => setState(() => _range = r),
         ),
       ],

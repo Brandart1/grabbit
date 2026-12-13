@@ -46,7 +46,8 @@ class FakeDownloader implements Downloader {
       if (clip != null) 'clipStartMs': clip.startMs,
       if (clip != null) 'clipEndMs': clip.endMs,
     };
-    return 't1';
+    // t1, t2, … for grabs in a row.
+    return 't${calls.where((c) => c == 'start').length}';
   }
 
   @override

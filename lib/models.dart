@@ -333,6 +333,9 @@ class HistoryEntry {
 /// One line under the quality choice, in Settings and on the Grab page.
 const qualityHint = 'Max can be 4K, but may not play everywhere.';
 
+/// Downloads the native side runs at the same time (`DownloadQueue.MAX_PARALLEL`).
+const maxParallelDownloads = 2;
+
 /// Shown when "keep a copy" was on but the copy could not be saved.
 const copyFailedText = "Couldn't save a copy to your gallery.";
 

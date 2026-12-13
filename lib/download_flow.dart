@@ -46,6 +46,13 @@ class DownloadFlow extends ChangeNotifier {
 
   bool get isRunning => phase == FlowPhase.running;
 
+  /// The download shown, once the native side named it.
+  String? get taskId => _taskId;
+
+  /// The native side said this download waits for a free slot (see "Queue" in the contract).
+  bool get isQueued => isRunning && _taskId != null && _queuedSeen;
+  bool _queuedSeen = false;
+
   /// Shows "Starting…" and collects events until [start] or [attach] names the
   /// task. Call it before asking the native side which task to attach to, so
   /// no event is missed in between.
@@ -65,6 +72,7 @@ class DownloadFlow extends ChangeNotifier {
     notified = false;
     _taskId = null;
     _cancelRequested = false;
+    _queuedSeen = false;
     _early.clear();
     _done = Completer<HistoryEntry?>();
     _sub ??= downloader.events.listen(_onEvent);
@@ -165,6 +173,7 @@ class DownloadFlow extends ChangeNotifier {
     }
     if (e.taskId != _taskId) return;
     state = e.state;
+    _queuedSeen = e.state == DownloadState.queued && e.waiting;
     if (e.progress >= 0 || e.state == DownloadState.queued) progress = e.progress;
     etaSeconds = e.etaSeconds;
     if (e.title != null) title = e.title;
@@ -230,6 +239,7 @@ class DownloadFlow extends ChangeNotifier {
 
   /// Human status line for the progress UI.
   String get statusText {
+    if (isQueued) return 'Waiting for other downloads to finish…';
     switch (state) {
       case DownloadState.fetching:
         return 'Getting video info…';
@@ -256,6 +266,19 @@ class DownloadFlow extends ChangeNotifier {
     _sub?.cancel();
     super.dispose();
   }
+}
+
+/// Status line of a download in the queue list (from its newest event).
+String queueStatusText(DownloadEvent e) {
+  final pct = e.progress >= 0 ? ' ${e.progress.round()}%' : '…';
+  return switch (e.state) {
+    DownloadState.queued => e.waiting ? 'Waiting' : 'Starting…',
+    DownloadState.fetching => 'Getting video info…',
+    DownloadState.processing => 'Processing…',
+    DownloadState.clipping => 'Cutting$pct',
+    DownloadState.converting => 'Making a smaller copy$pct',
+    _ => 'Downloading$pct',
+  };
 }
 
 String _eta(int s) => s < 60 ? '$s s' : '${s ~/ 60} min ${s % 60} s';
