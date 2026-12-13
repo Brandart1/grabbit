@@ -58,6 +58,8 @@ class DownloadService : Service() {
         owner: GrabbitActivity?,
         /** Section to cut from the download; null = the full video. */
         val clip: ClipRange?,
+        /** Pictures of an Instagram post: jpg | png | webp. */
+        val imageFormat: String = "jpg",
     ) {
         /** The activity whose Flutter UI started this download, while it exists. */
         val owner = WeakReference(owner)
@@ -110,9 +112,12 @@ class DownloadService : Service() {
             keepCopy: Boolean,
             owner: GrabbitActivity? = null,
             clip: ClipRange? = null,
+            imageFormat: String = "jpg",
         ): String {
-            val task =
-                Task(UUID.randomUUID().toString(), url, format, quality, keepCopy, owner, clip)
+            val task = Task(
+                UUID.randomUUID().toString(), url, format, quality, keepCopy, owner, clip,
+                DownloadSettings.imageFormatOf(imageFormat),
+            )
             tasks[task.id] = task
             order.add(task.id)
             emit(task, force = true)

@@ -7,11 +7,36 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** What a download is started with (wire values of docs/channel-contract.md). */
-data class DownloadSettings(val format: String, val quality: String, val keepCopy: Boolean) {
+/**
+ * What a download is started with (wire values of docs/channel-contract.md).
+ * [imageFormat] is only used for Instagram posts with pictures (jpg | png | webp).
+ */
+data class DownloadSettings(
+    val format: String,
+    val quality: String,
+    val keepCopy: Boolean,
+    val imageFormat: String = "jpg",
+) {
     companion object {
         private val formats = setOf("mp4", "webm", "m4a", "mp3")
         private val qualities = setOf("max", "best", "1080", "720", "smallest")
+        val imageFormats = setOf("jpg", "png", "webp")
+
+        fun imageFormatOf(value: String?): String = value?.takeIf { it in imageFormats } ?: "jpg"
+
+        /**
+         * The defaults for a link of [kind], read through [read] (a key without the
+         * "flutter." prefix → its String value or null). Keys (written by Dart's Store):
+         * `format.<videoKey>` / `quality.<videoKey>` per video kind ([LinkKind.videoKey]),
+         * falling back to the single `format` / `quality` of app versions before 2.0.0-alpha.7
+         * when the kind has no value yet (that is the migration: nothing is rewritten),
+         * then to mp4 / best; `imageFormat` (jpg when missing or unknown).
+         */
+        fun forKind(kind: LinkKind, read: (String) -> String?, keepCopy: Boolean?): DownloadSettings {
+            val format = read("format.${kind.videoKey}") ?: read("format")
+            val quality = read("quality.${kind.videoKey}") ?: read("quality")
+            return of(format, quality, keepCopy).copy(imageFormat = imageFormatOf(read("imageFormat")))
+        }
 
         /** Same fallbacks as Dart's `AppSettings`: unknown → mp4 / best; audio ignores quality. */
         fun of(format: String?, quality: String?, keepCopy: Boolean?): DownloadSettings {
@@ -31,12 +56,13 @@ data class DownloadSettings(val format: String, val quality: String, val keepCop
 object FlutterPrefs {
     private const val FILE = "FlutterSharedPreferences"
 
-    fun settings(context: Context): DownloadSettings {
+    /** The user's defaults for [url]'s kind ([LinkKind]). */
+    fun settings(context: Context, url: String): DownloadSettings {
         val prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
         // runCatching: a value of an unexpected type throws ClassCastException.
-        return DownloadSettings.of(
-            runCatching { prefs.getString("flutter.format", null) }.getOrNull(),
-            runCatching { prefs.getString("flutter.quality", null) }.getOrNull(),
+        return DownloadSettings.forKind(
+            LinkKind.of(url),
+            { key -> runCatching { prefs.getString("flutter.$key", null) }.getOrNull() },
             runCatching { prefs.getBoolean("flutter.keepCopy", false) }.getOrNull(),
         )
     }

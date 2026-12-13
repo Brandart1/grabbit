@@ -148,6 +148,7 @@ abstract class GrabbitActivity : FlutterActivity() {
         val format = call.argument<String>("format") ?: "mp4"
         val quality = call.argument<String>("quality") ?: "best"
         val keepCopy = call.argument<Boolean>("keepCopy") ?: false
+        val imageFormat = DownloadSettings.imageFormatOf(call.argument<String>("imageFormat"))
         val clip = try {
             ClipRange.of(call.argument<Number>("clipStartMs"), call.argument<Number>("clipEndMs"))
         } catch (e: IllegalArgumentException) {
@@ -156,7 +157,9 @@ abstract class GrabbitActivity : FlutterActivity() {
 
         requestStoragePermissionIfNeeded(keepCopy)
         val taskId =
-            DownloadService.start(this, url, format, quality, keepCopy, owner = this, clip = clip)
+            DownloadService.start(
+                this, url, format, quality, keepCopy, owner = this, clip = clip, imageFormat = imageFormat,
+            )
         onDownloadStarted(taskId)
         result.success(taskId)
     }

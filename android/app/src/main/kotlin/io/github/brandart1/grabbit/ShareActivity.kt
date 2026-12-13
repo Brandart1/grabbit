@@ -54,9 +54,10 @@ class ShareActivity : GrabbitActivity() {
         shareUrl = Urls.extract(text)
         shareTaskId = null
         val url = shareUrl ?: return false
-        val settings = FlutterPrefs.settings(this)
+        val settings = FlutterPrefs.settings(this, url)
         shareTaskId = DownloadService.start(
             this, url, settings.format, settings.quality, settings.keepCopy, owner = this,
+            imageFormat = settings.imageFormat,
         )
         return settings.keepCopy
     }
