@@ -16,6 +16,7 @@ Both sides must match this file. Change it together with the code.
 | `getShareTask` | – | `null` when not a share launch, else `{url: String?, taskId: String?, event: Map?}`: `url` = the link found in the shared text (null → Dart shows "couldn't find a link"); `taskId` = the download the native side already started for it (null → Dart starts one with `startDownload`); `event` = that task's newest progress event (same map as on the EventChannel; it may already be `done`/`error`). Dart must listen to the EventChannel **before** calling this, so nothing is missed in between. |
 | `startDownload` | `{url: String, format: "mp4"\|"webm"\|"m4a"\|"mp3", quality: "max"\|"best"\|"1080"\|"720"\|"smallest", keepCopy: bool, clipStartMs: int?, clipEndMs: int?}` | `String` taskId. Download runs in a foreground service. The calling activity becomes the task's owner (see "Who presents the result"). `clipStartMs`/`clipEndMs` (both or neither; start ≥ 0, end − start ≥ 1000) = keep only that section, see "Sections"; else `PlatformException(code: "bad_args")`. The share pop-up never sends them. |
 | `getInfo` | `{url: String}` | `{title: String?, durationMs: int?, thumbnailUrl: String?, previewUrl: String?, previewHeaders: Map<String,String>?, previewIsHls: bool, isLive: bool}` for the Grab page, from `yt-dlp -J --no-playlist` with the same `--cache-dir` as downloads (waits while yt-dlp updates). `durationMs` is null for live/upcoming videos, unknown lengths and posts with several videos. `previewUrl` = a low-resolution (ideally 240–480p H.264, progressive before HLS) stream for the preview player, opened with `previewHeaders`; null if there is none (e.g. audio only). A newer `getInfo` call stops the running one, which then fails with code `cancelled`. Errors: `PlatformException` whose code is an error code (see "Error codes") and whose message is yt-dlp's error line(s). |
+| `getWorkerInfo` | `{url: String}` | Same map as `getInfo`, for TikTok links only, from the `grabbit-api` Worker (see "TikTok via the Worker"); no yt-dlp. `previewUrl` = the smallest H.264 format, `previewHeaders` = the Worker's download headers (User-Agent, Referer, Cookie). Errors: `unsupported` (not a TikTok link, or the Worker is turned off in this build), `worker_failed` (anything else). Dart (`PreferWorkerInfoSource`) then calls `getInfo`. |
 | `cancelDownload` | `{taskId: String}` | `null` |
 | `shareFile` | `{path: String, mimeType: String}` | `null`; opens the system share sheet (FileProvider URI) |
 | `openFile` | `{path: String, mimeType: String}` | `null`; `ACTION_VIEW` (used from history) |
@@ -93,9 +94,31 @@ Not from yt-dlp: `clip_failed` – the download worked but cutting the section f
     as mkv. For webm, `max` is the same as `best` (the best resolution webm). Audio formats ignore quality (Dart sends `best`).
   - `1080` / `720` cap the height; `smallest` = worst video that still has audio.
 
+## TikTok via the Worker
+TikTok links (`*.tiktok.com`, incl. `vm.`/`vt.` short links; Kotlin `TikTok.isTikTok`, Dart `isTikTokUrl`, same test cases)
+skip yt-dlp when possible:
+- Worker `grabbit-api` (source in `server/`, API in `server/README.md`): `GET <base>/v1/resolve?url=…` with header
+  `X-Grabbit-Client: <versionName>`. Base URL = `BuildConfig.GRABBIT_API`, default `https://grabbit-api.brandart1.workers.dev`,
+  set at build time with `--dart-define=GRABBIT_API=<url>` (empty = Worker path off).
+- The Worker only resolves the link. The phone downloads the MP4 **directly from TikTok's CDN** (OkHttp, `WorkerClient`)
+  with the headers the Worker returns (User-Agent, Referer, Cookie); the play URLs are not bound to the Worker's IP.
+  Cookies are only sent to TikTok media hosts (`TikTok.isMediaHost`).
+- Only for format `mp4` and `m4a`; `webm` and `mp3` always use yt-dlp. Format choice (`TikTok.pick`), heights are the
+  short side (portrait 720×1280 counts as 720):
+  `best` = highest-resolution H.264 (else highest overall); `max` = highest resolution, any codec (may be H.265);
+  `1080`/`720` = best at or below, H.264 preferred, else the smallest; `smallest` = lowest resolution, smallest file;
+  `m4a` = the smallest format (all have the same AAC track), audio taken out with the media3 Transformer (state `processing`).
+- Events: `fetching` while the Worker answers, `running` with progress/ETA during the download, then as usual
+  (sections → `clipping`, gallery copy, history, notifications, share). File name like yt-dlp's: `Title_<id>.mp4`
+  (ASCII, title ≤ 60 bytes, `TikTok.fileName`).
+- **Any** failure on this path (Worker error or non-2xx, network, parse, unsupported post such as a photo slideshow,
+  download or audio extraction error) is silent: partial files are deleted, the task goes back to `fetching` and the
+  normal yt-dlp download runs. Only cancel stops it. A section cut that fails is still `clip_failed`.
+
 ## Sections (Grab page only)
 - Dart: `VideoInfoSource` (`lib/video_info.dart`) is the only way the UI gets video info, so a different backend can replace
-  yt-dlp's `getInfo` without UI changes. The preview is a paused `video_player` (ExoPlayer) on `previewUrl`, seeked
+  yt-dlp's `getInfo` without UI changes. The app uses `PreferWorkerInfoSource`: `getWorkerInfo` for TikTok links, `getInfo` otherwise
+  and whenever the Worker fails. The preview is a paused `video_player` (ExoPlayer) on `previewUrl`, seeked
   (debounced 150 ms) to the handle being dragged; the thumbnail shows while it loads or if it fails.
   The slider works in whole seconds (the end may be the exact duration); minimum 1 s; a video needs ≥ 2 s and a known length.
 - Native (`DownloadService.cutSection`, `Clipper.kt`): the file is downloaded as usual (MP3: constant bitrate 192K, or 96K for
@@ -154,4 +177,5 @@ The service owns the result of every download:
 - Extra PlatformException codes: `bad_args`, `file_missing`, `no_app`, `native_error`, `busy`.
 - keepCopy on Android 7–9 asks for WRITE_EXTERNAL_STORAGE. If denied, or if the copy fails, `done` arrives with `savedUri: null`
   and `copyError` set (not an error).
-- JVM unit tests for `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`, `ClipRange`, `Clips`, `InfoJson`, `Mp3Cutter`: `cd android && ./gradlew :app:testDebugUnitTest`.
+- JVM unit tests for `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`, `ClipRange`, `Clips`, `InfoJson`, `Mp3Cutter`, `TikTok`: `cd android && ./gradlew :app:testDebugUnitTest`.
+- Worker tests: `cd server && node --test`.
