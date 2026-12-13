@@ -177,6 +177,7 @@ class AppSettings {
     this.keepCopy = false,
     this.imageFormat = ImageFormat.jpg,
     this.kinds = const {},
+    this.clipboardCheck = true,
   });
 
   final VideoFormat format;
@@ -188,6 +189,9 @@ class AppSettings {
 
   /// Per-kind video defaults; a missing kind uses [format]/[quality].
   final Map<VideoKind, KindDefault> kinds;
+
+  /// Offer a copied link on the Grab page when the app comes to the foreground.
+  final bool clipboardCheck;
 
   /// Quality is meaningless for audio, so it is sent as "best".
   String get wireFormat => format.wire;
@@ -201,7 +205,8 @@ class AppSettings {
 
   AppSettings forKind(VideoKind kind) {
     final d = defaultFor(kind);
-    return AppSettings(format: d.format, quality: d.quality, keepCopy: keepCopy, imageFormat: imageFormat);
+    return AppSettings(
+        format: d.format, quality: d.quality, keepCopy: keepCopy, imageFormat: imageFormat, clipboardCheck: clipboardCheck);
   }
 
   AppSettings withKind(VideoKind kind, KindDefault value) =>
@@ -213,6 +218,7 @@ class AppSettings {
     bool? keepCopy,
     ImageFormat? imageFormat,
     Map<VideoKind, KindDefault>? kinds,
+    bool? clipboardCheck,
   }) =>
       AppSettings(
         format: format ?? this.format,
@@ -220,6 +226,7 @@ class AppSettings {
         keepCopy: keepCopy ?? this.keepCopy,
         imageFormat: imageFormat ?? this.imageFormat,
         kinds: kinds ?? this.kinds,
+        clipboardCheck: clipboardCheck ?? this.clipboardCheck,
       );
 }
 

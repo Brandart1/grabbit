@@ -10,6 +10,7 @@ import 'app_update.dart';
 import 'build_channel.dart';
 import 'clip.dart';
 import 'clip_picker.dart';
+import 'clipboard_offer.dart';
 import 'download_flow.dart';
 import 'downloader.dart';
 import 'models.dart';
@@ -85,7 +86,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final s = widget.state;
     final pages = [
-      GrabPage(state: s),
+      GrabPage(state: s, active: _index == 0),
       HistoryPage(state: s),
       SettingsPage(state: s),
       AboutPage(updates: widget.updates),
@@ -116,14 +117,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 // ---------------------------------------------------------------- Grab
 
 class GrabPage extends StatefulWidget {
-  const GrabPage({super.key, required this.state});
+  const GrabPage({super.key, required this.state, this.active = true});
   final AppState state;
+
+  /// The Grab tab is the one on screen (a copied link is only offered then).
+  final bool active;
 
   @override
   State<GrabPage> createState() => _GrabPageState();
 }
 
-class _GrabPageState extends State<GrabPage> {
+class _GrabPageState extends State<GrabPage> with WidgetsBindingObserver {
   final _controller = TextEditingController();
   late final DownloadFlow _flow = DownloadFlow(widget.state.downloader);
   String? _hint;
@@ -144,10 +148,61 @@ class _GrabPageState extends State<GrabPage> {
   bool _section = false;
   ClipRange? _range;
 
+  // A copied link offered in a banner, and whether the clipboard is still to be
+  // looked at since the app came to the foreground (once per return, see
+  // [ClipboardReader]).
+  String? _offer;
+  bool _clipboardPending = true;
+
   @override
   void initState() {
     super.initState();
     _controller.addListener(_onLinkChanged);
+    WidgetsBinding.instance.addObserver(this);
+    // Started in the foreground: look once the first frame is up (the window has focus).
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final s = WidgetsBinding.instance.lifecycleState;
+      if (s == null || s == AppLifecycleState.resumed) _checkClipboard();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState s) {
+    // Flutter reports "resumed" on Android only once the window has focus, which
+    // Android 10+ requires for reading the clipboard. "inactive" alone (notification
+    // shade, a dialog of another app) is no new visit, so it doesn't read again.
+    if (s == AppLifecycleState.hidden || s == AppLifecycleState.paused) _clipboardPending = true;
+    if (s == AppLifecycleState.resumed) _checkClipboard();
+  }
+
+  @override
+  void didUpdateWidget(GrabPage old) {
+    super.didUpdateWidget(old);
+    // Came back on another tab, then switched to Grab: look now (still once).
+    if (widget.active && !old.active) _checkClipboard();
+  }
+
+  Future<void> _checkClipboard() async {
+    if (!_clipboardPending || !widget.active || !mounted) return;
+    final st = widget.state;
+    if (!st.settings.clipboardCheck) return;
+    _clipboardPending = false;
+    if (_flow.isRunning) return;
+    if (!await st.clipboard.hasText()) return;
+    final text = await st.clipboard.readText();
+    if (!mounted) return;
+    final url = clipboardOffer(text, last: st.store.lastClipboardLink, current: extractUrl(_controller.text));
+    if (url == null || _flow.isRunning) return;
+    unawaited(st.store.setLastClipboardLink(url));
+    setState(() => _offer = url);
+  }
+
+  void _grabOffer() {
+    final url = _offer;
+    if (url == null) return;
+    _controller.text = url;
+    setState(() => _offer = null);
+    _grab();
   }
 
   bool get _canSection => _info?.canSection == true && _info!.url == _infoUrl;
@@ -162,6 +217,7 @@ class _GrabPageState extends State<GrabPage> {
 
   void _onLinkChanged() {
     final url = extractUrl(_controller.text);
+    if (url != null && url == _offer) setState(() => _offer = null);
     if (url == _infoUrl) return;
     _infoTimer?.cancel();
     setState(() {
@@ -210,6 +266,7 @@ class _GrabPageState extends State<GrabPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _infoTimer?.cancel();
     _controller.dispose();
     _flow.dispose();
@@ -227,6 +284,8 @@ class _GrabPageState extends State<GrabPage> {
       _expanded = false;
     });
     FocusManager.instance.primaryFocus?.unfocus();
+    // A grabbed link is not offered from the clipboard afterwards.
+    unawaited(widget.state.store.setLastClipboardLink(url));
     final clip = _section && _canSection && url == _info!.url ? _range : null;
     await _flow.start(url, _choice, clip: clip);
     widget.state.reloadHistory();
@@ -239,6 +298,10 @@ class _GrabPageState extends State<GrabPage> {
       builder: (context, _) => ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          if (_offer != null && !_flow.isRunning) ...[
+            _offerBanner(context, _offer!),
+            const SizedBox(height: 12),
+          ],
           TextField(
             controller: _controller,
             enabled: !_flow.isRunning,
@@ -274,6 +337,45 @@ class _GrabPageState extends State<GrabPage> {
           const SizedBox(height: 24),
           _status(context),
         ],
+      ),
+    );
+  }
+
+  /// "Grab copied link?" with Grab and Dismiss, above the field (like a suggestion
+  /// chip: nothing is filled in or started until the user taps Grab).
+  Widget _offerBanner(BuildContext context, String url) {
+    final t = Theme.of(context);
+    return Card(
+      key: const Key('clipboard-offer'),
+      margin: EdgeInsets.zero,
+      color: t.colorScheme.secondaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Icon(Icons.content_paste, color: t.colorScheme.onSecondaryContainer),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('Grab copied link?', style: t.textTheme.titleSmall),
+                Text(shortLink(url), style: t.textTheme.bodySmall, maxLines: 1, overflow: TextOverflow.ellipsis),
+              ]),
+            ),
+          ]),
+          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+            TextButton(
+              key: const Key('clipboard-dismiss'),
+              onPressed: () => setState(() => _offer = null),
+              child: const Text('Dismiss'),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonal(
+              key: const Key('clipboard-grab'),
+              onPressed: _grabOffer,
+              child: const Text('Grab'),
+            ),
+          ]),
+        ]),
       ),
     );
   }
@@ -819,6 +921,16 @@ class _SettingsPageState extends State<SettingsPage> {
                 'videos inside Instagram posts are saved as MP4.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
+            ),
+            SwitchListTile(
+              key: const Key('clipboard-check'),
+              title: const Text('Offer copied links'),
+              subtitle: const Text(
+                'When you open Grabbit with a YouTube, TikTok or Instagram link copied, the Grab page offers it. '
+                'Android shows a short note when an app reads the clipboard.',
+              ),
+              value: s.clipboardCheck,
+              onChanged: (v) => st.updateSettings(s.copyWith(clipboardCheck: v)),
             ),
             SwitchListTile(
               title: const Text('Also save a copy to gallery / Music'),

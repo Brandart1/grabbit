@@ -11,7 +11,7 @@ import 'models.dart';
 /// docs/channel-contract.md).
 ///
 /// Keys: `format.<kind>` / `quality.<kind>` per [VideoKind], `imageFormat`,
-/// `keepCopy`; `format` / `quality` are the single default of older versions, only
+/// `keepCopy`, `clipboardCheck` (Dart only), `clipboardLastLink` (Dart only); `format` / `quality` are the single default of older versions, only
 /// read (each kind without its own value starts with it).
 class Store {
   Store(this._prefs);
@@ -23,6 +23,8 @@ class Store {
   static const _kQuality = 'quality';
   static const _kKeep = 'keepCopy';
   static const _kImageFormat = 'imageFormat';
+  static const _kClipboardCheck = 'clipboardCheck';
+  static const _kClipboardLast = 'clipboardLastLink';
   static String formatKey(VideoKind k) => 'format.${k.key}';
   static String qualityKey(VideoKind k) => 'quality.${k.key}';
 
@@ -44,12 +46,14 @@ class Store {
       );
     }
     final keep = _prefs.get(_kKeep);
+    final clip = _prefs.get(_kClipboardCheck);
     return AppSettings(
       format: legacy.format,
       quality: legacy.quality,
       keepCopy: keep is bool ? keep : false,
       imageFormat: ImageFormat.parse(_string(_kImageFormat)),
       kinds: kinds,
+      clipboardCheck: clip is bool ? clip : true,
     );
   }
 
@@ -61,5 +65,14 @@ class Store {
     }
     await _prefs.setString(_kImageFormat, s.imageFormat.wire);
     await _prefs.setBool(_kKeep, s.keepCopy);
+    await _prefs.setBool(_kClipboardCheck, s.clipboardCheck);
+  }
+
+  /// The link last offered from the clipboard or grabbed, so it is offered only once
+  /// (kept on the phone only, like the history).
+  String? get lastClipboardLink => _string(_kClipboardLast);
+
+  Future<void> setLastClipboardLink(String url) async {
+    await _prefs.setString(_kClipboardLast, url);
   }
 }

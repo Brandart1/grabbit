@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 import 'package:grabbit/clip.dart';
+import 'package:grabbit/clipboard_offer.dart';
 import 'package:grabbit/downloader.dart';
 import 'package:grabbit/frame_preview.dart';
 import 'package:grabbit/models.dart';
@@ -137,5 +138,24 @@ class FakeFramePreview extends FramePreview {
   void dispose() {
     disposed = true;
     super.dispose();
+  }
+}
+
+/// A clipboard for the copied-link offer; counts reads (each one is a toast on Android 12+).
+class FakeClipboard implements ClipboardReader {
+  String? text;
+  int hasTextCalls = 0;
+  int reads = 0;
+
+  @override
+  Future<bool> hasText() async {
+    hasTextCalls++;
+    return text != null;
+  }
+
+  @override
+  Future<String?> readText() async {
+    reads++;
+    return text;
   }
 }

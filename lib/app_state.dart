@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import 'clipboard_offer.dart';
 import 'downloader.dart';
 import 'frame_preview.dart';
 import 'models.dart';
@@ -15,7 +16,9 @@ class AppState extends ChangeNotifier {
     this.store, {
     VideoInfoSource? info,
     FramePreviewFactory? previews,
+    ClipboardReader? clipboard,
   })  : info = info ?? const PreferWorkerInfoSource(),
+        clipboard = clipboard ?? const SystemClipboardReader(),
         previews = previews ?? VideoPlayerFramePreview.new,
         settings = store.loadSettings() {
     reloadHistory();
@@ -32,6 +35,9 @@ class AppState extends ChangeNotifier {
   /// Title/duration/preview of a link before grabbing it (Grab page only).
   final VideoInfoSource info;
   final FramePreviewFactory previews;
+
+  /// For offering a copied link on the Grab page.
+  final ClipboardReader clipboard;
   AppSettings settings;
   List<HistoryEntry> history = const [];
   StreamSubscription<DownloadEvent>? _sub;
