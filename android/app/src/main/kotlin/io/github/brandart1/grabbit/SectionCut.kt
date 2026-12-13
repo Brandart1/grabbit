@@ -326,114 +326,172 @@ class SectionWriter(private val output: File, val startUs: Long, val endUs: Long
 /**
  * Sets the presentation length of an MP4 written by [Mp4Muxer]: every track's edit
  * (`elst`), track (`tkhd`) and the movie (`mvhd`) duration become at most
- * [durationUs]. Only fixed-size fields are rewritten in place, so sample offsets stay
- * valid wherever the muxer put its `moov`.
+ * [durationUs]. A track without an edit list (its first sample was at exactly 0) gets
+ * one (`media_time` 0), so a reference frame kept past the end stays hidden there too.
+ * The `moov` only grows into the `free` box the muxer leaves after it, or at the end of
+ * the file when it is the last box, so no sample offset changes; if neither is possible
+ * the missing edit lists are left out.
  */
 object Mp4Durations {
-    private val containers = setOf("moov", "trak", "edts")
+    private class Box(val type: String, val start: Int, val end: Int, val header: Int)
 
     fun limit(file: File, durationUs: Long) {
         RandomAccessFile(file, "rw").use { raf ->
-            val moov = findTop(raf, "moov") ?: throw IOException("no moov box")
-            val (moovStart, moovEnd) = moov
-            var movieTimescale = 0L
-            var mvhdDuration: Long? = null // (offset, version) remembered below
-            var mvhdAt = -1L
-            var mvhdVersion = 0
-            val trackDurations = ArrayList<Long>()
+            val top = topBoxes(raf)
+            val index = top.indexOfFirst { it.first == "moov" }
+            if (index < 0) throw IOException("no moov box")
+            val (_, moovStart, moovEnd) = top[index]
+            val next = top.getOrNull(index + 1)
+            val bytes = ByteArray((moovEnd - moovStart).toInt())
+            raf.seek(moovStart)
+            raf.readFully(bytes)
 
-            // mvhd first: its timescale is what tkhd and elst durations use.
-            for ((type, start, end) in children(raf, moovStart + 8, moovEnd)) {
-                if (type == "mvhd") {
-                    raf.seek(start + 8)
-                    mvhdVersion = raf.readUnsignedByte()
-                    raf.seek(start + 8 + 4 + if (mvhdVersion == 1) 16 else 8)
-                    movieTimescale = raf.readInt().toLong() and 0xFFFFFFFFL
-                    mvhdAt = raf.filePointer
-                    mvhdDuration = if (mvhdVersion == 1) raf.readLong() else raf.readInt().toLong() and 0xFFFFFFFFL
-                    break
-                }
-            }
-            if (movieTimescale <= 0 || mvhdAt < 0) throw IOException("no mvhd")
-            val limit = Math.floorDiv(durationUs * movieTimescale + 500_000, 1_000_000)
-
-            for ((type, start, end) in children(raf, moovStart + 8, moovEnd)) {
-                if (type != "trak") continue
-                var tkhdAt = -1L
-                var tkhdVersion = 0
-                var trackDuration = 0L
-                var presented: Long? = null
-                for ((t2, s2, e2) in children(raf, start + 8, end)) {
-                    when (t2) {
-                        "tkhd" -> {
-                            raf.seek(s2 + 8)
-                            tkhdVersion = raf.readUnsignedByte()
-                            tkhdAt = s2 + 12 + if (tkhdVersion == 1) 16 + 8 else 8 + 8
-                            raf.seek(tkhdAt)
-                            trackDuration = if (tkhdVersion == 1) raf.readLong() else raf.readInt().toLong() and 0xFFFFFFFFL
-                        }
-                        "edts" -> for ((t3, s3, _) in children(raf, s2 + 8, e2)) {
-                            if (t3 == "elst") presented = limitElst(raf, s3, limit)
-                        }
+            val withEdits = patch(bytes, durationUs, insertEdits = true)
+            val growth = withEdits.size - bytes.size
+            val nextIsFree = next != null && next.first == "free" && next.second == moovEnd
+            val freeSize = if (nextIsFree) next!!.third - next.second else 0L
+            when {
+                growth == 0 -> write(raf, moovStart, withEdits)
+                nextIsFree && (freeSize == growth.toLong() || freeSize >= growth + 8L) -> {
+                    write(raf, moovStart, withEdits)
+                    val left = freeSize - growth
+                    if (left > 0) {
+                        raf.seek(moovStart + withEdits.size)
+                        raf.writeInt(left.toInt())
+                        raf.write("free".toByteArray(Charsets.ISO_8859_1))
                     }
                 }
-                if (tkhdAt < 0) continue
-                val newDuration = presented ?: minOf(trackDuration, limit)
-                raf.seek(tkhdAt)
-                if (tkhdVersion == 1) raf.writeLong(newDuration) else raf.writeInt(newDuration.toInt())
-                trackDurations += newDuration
+                next == null -> write(raf, moovStart, withEdits)
+                else -> write(raf, moovStart, patch(bytes, durationUs, insertEdits = false))
             }
-            val movie = trackDurations.maxOrNull() ?: minOf(mvhdDuration ?: limit, limit)
-            raf.seek(mvhdAt)
-            if (mvhdVersion == 1) raf.writeLong(movie) else raf.writeInt(movie.toInt())
         }
     }
 
-    /**
-     * Shortens the edits of the `elst` at [start] so they present at most [limit]
-     * (movie timescale) in total; returns the new total.
-     */
-    private fun limitElst(raf: RandomAccessFile, start: Long, limit: Long): Long {
-        raf.seek(start + 8)
-        val version = raf.readUnsignedByte()
-        raf.skipBytes(3)
-        val count = raf.readInt()
-        val entrySize = if (version == 1) 20 else 12
-        var total = 0L
-        for (i in 0 until count) {
-            val at = start + 16 + i.toLong() * entrySize
-            raf.seek(at)
-            val d = if (version == 1) raf.readLong() else raf.readInt().toLong() and 0xFFFFFFFFL
-            val left = maxOf(0L, limit - total)
-            val nd = minOf(d, left)
-            if (nd != d) {
-                raf.seek(at)
-                if (version == 1) raf.writeLong(nd) else raf.writeInt(nd.toInt())
-            }
-            total += nd
-        }
-        return total
+    private fun write(raf: RandomAccessFile, at: Long, bytes: ByteArray) {
+        raf.seek(at)
+        raf.write(bytes)
     }
 
-    private data class Box(val type: String, val start: Long, val end: Long)
-
-    private fun findTop(raf: RandomAccessFile, type: String): Pair<Long, Long>? =
-        children(raf, 0, raf.length()).firstOrNull { it.type == type }?.let { it.start to it.end }
-
-    private fun children(raf: RandomAccessFile, from: Long, to: Long): List<Box> {
-        val out = ArrayList<Box>()
-        var p = from
-        while (p + 8 <= to) {
+    /** (type, start, end) of the top-level boxes. */
+    private fun topBoxes(raf: RandomAccessFile): List<Triple<String, Long, Long>> {
+        val out = ArrayList<Triple<String, Long, Long>>()
+        var p = 0L
+        val length = raf.length()
+        while (p + 8 <= length) {
             raf.seek(p)
             var size = raf.readInt().toLong() and 0xFFFFFFFFL
-            val typeBytes = ByteArray(4)
-            raf.readFully(typeBytes)
-            val type = String(typeBytes, Charsets.ISO_8859_1)
-            if (size == 1L) size = raf.readLong() else if (size == 0L) size = to - p
-            if (size < 8 || p + size > to) throw IOException("bad box $type")
-            out += Box(type, p, p + size)
+            val type = ByteArray(4).also { raf.readFully(it) }.toString(Charsets.ISO_8859_1)
+            if (size == 1L) size = raf.readLong() else if (size == 0L) size = length - p
+            if (size < 8 || p + size > length) throw IOException("bad box $type")
+            out += Triple(type, p, p + size)
             p += size
         }
         return out
+    }
+
+    private fun children(b: ByteArray, from: Int, to: Int): List<Box> {
+        val out = ArrayList<Box>()
+        var p = from
+        while (p + 8 <= to) {
+            var size = ByteBuffer.wrap(b, p, 4).int.toLong() and 0xFFFFFFFFL
+            val type = String(b, p + 4, 4, Charsets.ISO_8859_1)
+            var header = 8
+            if (size == 1L) {
+                size = ByteBuffer.wrap(b, p + 8, 8).long
+                header = 16
+            } else if (size == 0L) size = (to - p).toLong()
+            if (size < header || p + size > to) throw IOException("bad box $type")
+            out += Box(type, p, (p + size).toInt(), header)
+            p += size.toInt()
+        }
+        return out
+    }
+
+    /** The patched `moov` (the whole box, [moov] includes its header). */
+    private fun patch(moov: ByteArray, durationUs: Long, insertEdits: Boolean): ByteArray {
+        val b = moov.copyOf()
+        val buf = ByteBuffer.wrap(b)
+        val moovBox = children(b, 0, b.size).single()
+        val kids = children(b, moovBox.header, b.size)
+        val mvhd = kids.firstOrNull { it.type == "mvhd" } ?: throw IOException("no mvhd")
+        val mvhdVersion = b[mvhd.start + 8].toInt()
+        val mvhdScaleAt = mvhd.start + 12 + if (mvhdVersion == 1) 16 else 8
+        val movieTimescale = buf.getInt(mvhdScaleAt).toLong() and 0xFFFFFFFFL
+        if (movieTimescale <= 0) throw IOException("bad mvhd")
+        val limit = Math.floorDiv(durationUs * movieTimescale + 500_000, 1_000_000)
+        fun readDur(at: Int, v1: Boolean) = if (v1) buf.getLong(at) else buf.getInt(at).toLong() and 0xFFFFFFFFL
+        fun writeDur(at: Int, v1: Boolean, d: Long) {
+            if (v1) buf.putLong(at, d) else buf.putInt(at, d.toInt())
+        }
+
+        val inserts = ArrayList<Pair<Int, ByteArray>>() // (offset after tkhd, edts box)
+        val grownTraks = ArrayList<Box>()
+        var movie = 0L
+        for (trak in kids.filter { it.type == "trak" }) {
+            val parts = children(b, trak.start + trak.header, trak.end)
+            val tkhd = parts.firstOrNull { it.type == "tkhd" } ?: continue
+            val tkhdV1 = b[tkhd.start + 8].toInt() == 1
+            val tkhdDurAt = tkhd.start + 12 + if (tkhdV1) 24 else 16
+            var presented: Long? = null
+            parts.firstOrNull { it.type == "edts" }?.let { edts ->
+                children(b, edts.start + edts.header, edts.end).firstOrNull { it.type == "elst" }?.let { elst ->
+                    val v1 = b[elst.start + 8].toInt() == 1
+                    val count = buf.getInt(elst.start + 12)
+                    var total = 0L
+                    for (i in 0 until count) {
+                        val at = elst.start + 16 + i * if (v1) 20 else 12
+                        val d = readDur(at, v1)
+                        val nd = minOf(d, maxOf(0L, limit - total))
+                        writeDur(at, v1, nd)
+                        total += nd
+                    }
+                    presented = total
+                }
+            }
+            val trackDuration = readDur(tkhdDurAt, tkhdV1)
+            val newDuration = presented ?: minOf(trackDuration, limit)
+            writeDur(tkhdDurAt, tkhdV1, newDuration)
+            movie = maxOf(movie, newDuration)
+            if (presented == null && insertEdits) {
+                inserts += tkhd.end to edts(newDuration)
+                grownTraks += trak
+            }
+        }
+        writeDur(mvhdScaleAt + 4, mvhdVersion == 1, movie)
+        if (inserts.isEmpty()) return b
+
+        // Splice the new boxes in and grow the sizes of their traks and the moov.
+        val out = java.io.ByteArrayOutputStream(b.size + inserts.size * 44)
+        var p = 0
+        for ((at, box) in inserts.sortedBy { it.first }) {
+            out.write(b, p, at - p)
+            out.write(box)
+            p = at
+        }
+        out.write(b, p, b.size - p)
+        val r = out.toByteArray()
+        val rb = ByteBuffer.wrap(r)
+        fun shift(pos: Int) = pos + inserts.filter { it.first <= pos }.sumOf { it.second.size }
+        for (trak in grownTraks) {
+            if (trak.header != 8) throw IOException("64-bit trak")
+            val added = inserts.filter { it.first > trak.start && it.first <= trak.end }.sumOf { it.second.size }
+            rb.putInt(shift(trak.start), (trak.end - trak.start) + added)
+        }
+        if (moovBox.header != 8) throw IOException("64-bit moov")
+        rb.putInt(0, r.size)
+        return r
+    }
+
+    /** An `edts` with one edit: the media from time 0 for [duration] (movie timescale). */
+    private fun edts(duration: Long): ByteArray {
+        val bb = ByteBuffer.allocate(44)
+        bb.putInt(44).put("edts".toByteArray(Charsets.ISO_8859_1))
+        bb.putInt(36).put("elst".toByteArray(Charsets.ISO_8859_1))
+        bb.putInt(1 shl 24) // version 1, no flags
+        bb.putInt(1) // one entry
+        bb.putLong(duration)
+        bb.putLong(0) // media_time
+        bb.putShort(1).putShort(0) // rate 1.0
+        return bb.array()
     }
 }

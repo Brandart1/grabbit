@@ -24,14 +24,15 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Cuts a section out of a finished download, on the device and without yt-dlp or
- * ffmpeg (which are going away):
- * - video, M4A: androidx.media3 Transformer with a ClippingConfiguration. A start
- *   after 0 makes the Transformer re-encode the video, so the cut is exact and not on
- *   the previous keyframe. Output is always MP4 (also for WebM).
- *   SDR H.264/H.265 MP4 ([TrimPlan]): trim optimization, i.e. only the frames from the
- *   cut to the next keyframe are re-encoded (same codec) and the rest is copied; if that
- *   fails, the full re-encode below runs instead.
- *   Anything else: the whole section is re-encoded to H.264 (HDR tone-mapped to SDR).
+ * ffmpeg:
+ * - video, M4A: first [CopyCutter], a copy without re-encoding (keyframe before the
+ *   start to the end, MP4 edit list for the exact start; any codec MP4 can hold:
+ *   H.264, H.265, VP9, AV1, AAC, Opus). Takes about as long as copying the section.
+ * - if that can't be done (container or codec it can't copy, or it fails): the
+ *   androidx.media3 Transformer with a ClippingConfiguration, as before. SDR H.264/H.265
+ *   MP4 ([TrimPlan]): trim optimization (only the frames from the cut to the next
+ *   keyframe re-encoded); anything else: the whole section re-encoded to H.264 (HDR
+ *   tone-mapped to SDR). Output MP4 (also for WebM).
  * - MP3: [Mp3Cutter] (Android has no MP3 encoder).
  */
 object Clipper {
@@ -43,10 +44,16 @@ object Clipper {
 
     private val main = Handler(Looper.getMainLooper())
 
+    /** How a section was cut (for the timing log). */
+    enum class Path(val label: String) {
+        COPY("copy"), TRIM("transformer-trim"), TRANSFORMER("transformer"), MP3("mp3")
+    }
+
     /**
      * Blocking; call from a worker thread. Writes the section of [input] to [output].
      * [onProgress] gets 0..100 (may not be called when the progress is unknown).
      * Throws [CancelledException] when [cancelled] turns true, [ClipException] on failure.
+     * Returns how it was cut.
      */
     fun clip(
         context: Context,
@@ -56,36 +63,75 @@ object Clipper {
         audioOnly: Boolean,
         cancelled: () -> Boolean,
         onProgress: (Int) -> Unit,
-    ) {
+    ): Path {
         output.delete()
+        var path: Path
         try {
             if (input.extension.equals("mp3", ignoreCase = true)) {
+                path = Path.MP3
                 input.inputStream().use { src ->
                     output.outputStream().use { dst -> Mp3Cutter.cut(src, dst, range) }
                 }
+            } else if (copyCut(input, output, range, audioOnly, cancelled, onProgress)) {
+                path = Path.COPY
             } else {
+                onProgress(0)
                 val app = context.applicationContext
                 val (mime, transfer) = if (audioOnly) null to null else probeVideo(input)
                 if (!audioOnly && TrimPlan.canOptimize(input.extension, mime, transfer)) {
+                    path = Path.TRIM
                     try {
                         transform(app, input, output, range, false, cancelled, onProgress, keepVideoMime = mime)
                     } catch (e: ClipException) {
                         Log.w(TAG, "trim optimization failed, re-encoding the whole section", e)
                         output.delete()
                         onProgress(0)
+                        path = Path.TRANSFORMER
                         transform(app, input, output, range, false, cancelled, onProgress)
                     }
                 } else {
+                    path = Path.TRANSFORMER
                     transform(app, input, output, range, audioOnly, cancelled, onProgress)
                 }
             }
             if (!output.isFile || output.length() == 0L) throw ClipException("The section came out empty")
+            return path
         } catch (e: Throwable) {
             output.delete()
             when (e) {
                 is CancelledException, is ClipException -> throw e
                 else -> throw ClipException(e.message ?: e.javaClass.simpleName, e)
             }
+        }
+    }
+
+    /**
+     * [CopyCutter] for [input]; false (output deleted, reason logged) when it can't copy
+     * this file, so the caller re-encodes instead. Cancel is passed on.
+     */
+    private fun copyCut(
+        input: File,
+        output: File,
+        range: ClipRange,
+        audioOnly: Boolean,
+        cancelled: () -> Boolean,
+        onProgress: (Int) -> Unit,
+    ): Boolean {
+        val t = Timing.now()
+        return try {
+            CopyCutter.cut(input, output, range, audioOnly, cancelled, onProgress)
+            true
+        } catch (e: InterruptedException) {
+            output.delete()
+            throw CancelledException()
+        } catch (e: Throwable) {
+            output.delete()
+            if (cancelled()) throw CancelledException()
+            // Our own messages only (no paths or titles in the log).
+            val reason = if (e is SectionWriter.Unsupported) e.message else e.javaClass.simpleName
+            Log.w(TAG, "copy cut not possible ($reason), re-encoding")
+            Timing.log("cut-copy-failed", t, "reason=$reason")
+            false
         }
     }
 

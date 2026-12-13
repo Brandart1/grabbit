@@ -229,5 +229,10 @@ class CopyCutTest {
         val r = CopyCutter.cut(File(input!!), out, ClipRange(a, b), System.getenv("GRABBIT_CUT_AUDIO") == "1", { false }) {}
         println("GRABBIT_CUT ms=${(System.nanoTime() - t) / 1_000_000} bytes=${out.length()} " +
             r.tracks.joinToString { "video=${it.video} start=${it.startUs} samples=${it.samples} sawEnd=${it.sawEnd}" })
+        // What media3 (ExoPlayer, Transformer) sees: first sample times and the frames around 0.
+        for (track in Mp4Probe.read(out, maxSamples = 400)) {
+            println("GRABBIT_CUT media3 ${track.mime} first=${track.times.first()} key=${track.keys.first()} " +
+                "aroundZero=${track.times.sorted().filter { it > -100_000 && it < 100_000 }}")
+        }
     }
 }

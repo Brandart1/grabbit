@@ -294,8 +294,9 @@ class DownloadService : Service() {
             var file = viaWorker ?: section?.first ?: downloadWithYtdlp(task, dir, titleFile, pathFile)
             task.clip?.let { clip ->
                 val t = Timing.now()
-                file = cutSection(task, file, cut ?: clip, clip)
-                Timing.log("cut", t, "sectionMs=${clip.endMs - clip.startMs}")
+                val (cutFile, how) = cutSection(task, file, cut ?: clip, clip)
+                file = cutFile
+                Timing.log("cut", t, "path=${how.label} sectionMs=${clip.endMs - clip.startMs} bytes=${file.length()}")
             }
             val mime = Formats.mimeFor(file)
 
@@ -710,7 +711,7 @@ class DownloadService : Service() {
      * and deletes it. Returns the section's file (same folder, [clip], the section's
      * position in the whole video, in the name).
      */
-    private fun cutSection(task: Task, file: File, range: ClipRange, clip: ClipRange): File {
+    private fun cutSection(task: Task, file: File, range: ClipRange, clip: ClipRange): Pair<File, Clipper.Path> {
         if (task.cancelled) throw YoutubeDL.CanceledException()
         task.state = "clipping"
         task.progress = 0.0
@@ -718,7 +719,7 @@ class DownloadService : Service() {
         emit(task, force = true)
         updateNotification(force = true)
         val out = File(file.parentFile, Clips.fileName(file.name, clip, Clips.outputExtension(task.format)))
-        try {
+        val how = try {
             Clipper.clip(
                 this, file, out, range, audioOnly = Formats.isAudio(task.format),
                 cancelled = { task.cancelled },
@@ -731,7 +732,7 @@ class DownloadService : Service() {
             throw YoutubeDL.CanceledException()
         }
         if (out.canonicalPath != file.canonicalPath) file.delete()
-        return out
+        return out to how
     }
 
     /**
