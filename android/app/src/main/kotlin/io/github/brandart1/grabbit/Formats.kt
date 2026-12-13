@@ -143,7 +143,22 @@ object Formats {
         "m4a" -> "audio/mp4"
         "mp3" -> "audio/mpeg"
         "opus", "ogg" -> "audio/ogg"
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
         else -> "application/octet-stream"
+    }
+
+    /**
+     * One MIME type for several files (ACTION_SEND_MULTIPLE, history): the type itself
+     * when all are equal, "image/" or "video/" plus a wildcard when they share the top
+     * level, else the wildcard type (written out in docs/channel-contract.md).
+     */
+    fun commonMime(mimes: List<String>): String {
+        val distinct = mimes.distinct()
+        if (distinct.size == 1) return distinct[0]
+        val tops = distinct.map { it.substringBefore('/') }.distinct()
+        return if (tops.size == 1 && distinct.isNotEmpty()) "${tops[0]}/*" else "*/*"
     }
 }
 

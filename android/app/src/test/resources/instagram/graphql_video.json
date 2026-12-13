@@ -1,0 +1,63 @@
+{
+ "data": {
+  "xig_polaris_media": {
+   "if_not_gated_logged_out": {
+    "pk": "3500000000000000020",
+    "id": "3500000000000000020_1",
+    "media_type": 2,
+    "original_width": 720,
+    "original_height": 1280,
+    "video_duration": 7.5,
+    "image_versions2": {
+     "candidates": [
+      {
+       "url": "https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/v1_720.jpg?stp=dst-jpg_e35&_nc_ht=example",
+       "width": 720,
+       "height": 1280
+      },
+      {
+       "url": "https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/v1_360.jpg?stp=dst-jpg_e35&_nc_ht=example",
+       "width": 360,
+       "height": 640
+      }
+     ]
+    },
+    "video_versions": [
+     {
+      "type": 101,
+      "url": "https://scontent-xx1-1.cdninstagram.com/o1/v/t16/v1_720.mp4?efg=x",
+      "width": 720,
+      "height": 1280
+     },
+     {
+      "type": 103,
+      "url": "https://scontent-xx1-1.cdninstagram.com/o1/v/t16/v1_480.mp4?efg=y",
+      "width": 480,
+      "height": 854
+     },
+     {
+      "type": 102,
+      "url": "https://scontent-xx1-1.cdninstagram.com/o1/v/t16/v1_720b.mp4?efg=z",
+      "width": 720,
+      "height": 1280
+     }
+    ],
+    "code": "DExAmPlE03c",
+    "user": {
+     "pk": "1000",
+     "username": "example.user",
+     "full_name": "Example User"
+    },
+    "caption": {
+     "text": "\n  Just a clip  \n"
+    }
+   },
+   "comments_connection": {
+    "edges": []
+   }
+  }
+ },
+ "extensions": {
+  "is_final": true
+ }
+}

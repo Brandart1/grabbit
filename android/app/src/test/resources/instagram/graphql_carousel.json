@@ -1,0 +1,127 @@
+{
+ "data": {
+  "xig_polaris_media": {
+   "if_not_gated_logged_out": {
+    "pk": "3500000000000000001",
+    "id": "3500000000000000001_1000",
+    "code": "DExAmPlE01a",
+    "media_type": 8,
+    "taken_at": 1765000000,
+    "user": {
+     "pk": "1000",
+     "username": "example.user",
+     "full_name": "Example User"
+    },
+    "caption": {
+     "text": "Sunny day at the lake \u2600\ufe0f\nsecond line #tag"
+    },
+    "carousel_media": [
+     {
+      "pk": "3500000000000000002",
+      "id": "3500000000000000002_1",
+      "media_type": 1,
+      "original_width": 1080,
+      "original_height": 1350,
+      "image_versions2": {
+       "candidates": [
+        {
+         "url": "https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/a1_640.jpg?stp=dst-jpg_e35&_nc_ht=example",
+         "width": 640,
+         "height": 800
+        },
+        {
+         "url": "https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/a1_1080.jpg?stp=dst-jpg_e35&_nc_ht=example",
+         "width": 1080,
+         "height": 1350
+        },
+        {
+         "url": "https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/a1_320.jpg?stp=dst-jpg_e35&_nc_ht=example",
+         "width": 320,
+         "height": 400
+        }
+       ]
+      },
+      "video_versions": null
+     },
+     {
+      "pk": "3500000000000000003",
+      "id": "3500000000000000003_1",
+      "media_type": 2,
+      "original_width": 720,
+      "original_height": 1280,
+      "video_duration": 7.5,
+      "image_versions2": {
+       "candidates": [
+        {
+         "url": "https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/a2_720.jpg?stp=dst-jpg_e35&_nc_ht=example",
+         "width": 720,
+         "height": 1280
+        },
+        {
+         "url": "https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/a2_360.jpg?stp=dst-jpg_e35&_nc_ht=example",
+         "width": 360,
+         "height": 640
+        }
+       ]
+      },
+      "video_versions": [
+       {
+        "type": 101,
+        "url": "https://scontent-xx1-1.cdninstagram.com/o1/v/t16/a2_720.mp4?efg=x",
+        "width": 720,
+        "height": 1280
+       },
+       {
+        "type": 103,
+        "url": "https://scontent-xx1-1.cdninstagram.com/o1/v/t16/a2_480.mp4?efg=y",
+        "width": 480,
+        "height": 854
+       },
+       {
+        "type": 102,
+        "url": "https://scontent-xx1-1.cdninstagram.com/o1/v/t16/a2_720b.mp4?efg=z",
+        "width": 720,
+        "height": 1280
+       }
+      ]
+     },
+     {
+      "pk": "3500000000000000004",
+      "id": "3500000000000000004_1",
+      "media_type": 1,
+      "original_width": 1080,
+      "original_height": 1350,
+      "image_versions2": {
+       "candidates": [
+        {
+         "url": "https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/a3_640.jpg?stp=dst-jpg_e35&_nc_ht=example",
+         "width": 640,
+         "height": 800
+        },
+        {
+         "url": "https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/a3_1080.jpg?stp=dst-jpg_e35&_nc_ht=example",
+         "width": 1080,
+         "height": 1350
+        },
+        {
+         "url": "https://scontent-xx1-1.cdninstagram.com/v/t51.0-15/a3_320.jpg?stp=dst-jpg_e35&_nc_ht=example",
+         "width": 320,
+         "height": 400
+        }
+       ]
+      },
+      "video_versions": null
+     }
+    ],
+    "image_versions2": null,
+    "video_versions": null
+   },
+   "comments_connection": {
+    "edges": []
+   }
+  }
+ },
+ "extensions": {
+  "is_final": true
+ }
+}
