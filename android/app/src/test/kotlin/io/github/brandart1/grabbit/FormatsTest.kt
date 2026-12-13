@@ -77,7 +77,7 @@ class FormatsTest {
     @Test
     fun mp4Smallest() {
         val args = Formats.args("mp4", "smallest")
-        assertEquals("bv*[height]+ba/b[height]/bv*+ba/b", value(args, "-f"))
+        assertEquals("bv*[height>0]+ba/b[height>0]/bv*+ba/b", value(args, "-f"))
         assertEquals("+res,vcodec:h264,acodec:aac,+size", value(args, "-S"))
         assertEquals("mp4", value(args, "--merge-output-format"))
     }

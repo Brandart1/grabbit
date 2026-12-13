@@ -63,11 +63,13 @@ object Formats {
                 // mp4: prefer H.264 + AAC (plays everywhere), fall back to anything, end up in MP4.
                 // "smallest" sorts by +res, which puts formats without a height first:
                 // YouTube's IAMF audio-only format 773 would then win and the "video"
-                // would be audio. [height] keeps only formats that have a picture.
+                // would be audio. [height>0] keeps only formats that have a picture (a bare
+                // "[height]" is no valid yt-dlp filter: it stopped every "smallest" MP4
+                // download with "Invalid filter specification"; checked on 2026.12.12).
                 "-f",
                 when {
                     cap.isNotEmpty() -> "bv*$cap+ba/b$cap/bv*+ba/b"
-                    smallest -> "bv*[height]+ba/b[height]/bv*+ba/b"
+                    smallest -> "bv*[height>0]+ba/b[height>0]/bv*+ba/b"
                     else -> "bv*+ba/b"
                 },
                 "-S",
