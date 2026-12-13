@@ -116,6 +116,20 @@ host = the part before the first `/`, `?` or `#`, without user info (`…@`), po
   `AppSettings.forLink`. The Grab page preselects the kind's default of the link in the field (`other` while it is empty);
   a format/quality picked on the page wins for that grab.
 
+## Copied links (Dart only)
+- The Grab page offers a copied link in a banner above the field ("Grab copied link?" + `host/path`, Grab / Dismiss;
+  nothing is filled in or started before Grab). No native code: Flutter's `Clipboard` behind `ClipboardReader`
+  (`lib/clipboard_offer.dart`).
+- When: at start-up and each time the app comes back from the background (`hidden`/`paused` → `resumed`; Flutter reports
+  `resumed` on Android only once the window has focus, which Android 10+ needs to read the clipboard), and only while the
+  Grab tab is shown (else when the user switches to it). An `inactive` spell alone (notification shade) is no new visit.
+  At most one read per visit; first `Clipboard.hasStrings` (only the clip's description, no toast), then one
+  `getData('text/plain')` (Android 12+ shows its "pasted from your clipboard" toast for that read).
+- What: the first link in the text (`extractUrl`), only for YouTube/TikTok/Instagram links (`linkKindOf` ≠ other), not
+  the link in the field, not the last link offered or grabbed (`flutter.clipboardLastLink`, written when offered and on
+  every Grab), not while a grab runs. Settings switch "Offer copied links" (`flutter.clipboardCheck`, Bool, default on;
+  off = no clipboard access at all). Both keys are Dart-only.
+
 ## Instagram posts
 yt-dlp saves no pictures, so `/p/` links (kind `instagram_post`) go through our own extractor on the phone first
 (`Instagram.kt` pure and JVM-tested, `InstagramClient.kt` network). No login, no stored cookies (the cookies Instagram sets are
