@@ -61,8 +61,15 @@ object Formats {
                     else listOf("--merge-output-format", "mp4", "--remux-video", "mp4")
             } else listOf(
                 // mp4: prefer H.264 + AAC (plays everywhere), fall back to anything, end up in MP4.
+                // "smallest" sorts by +res, which puts formats without a height first:
+                // YouTube's IAMF audio-only format 773 would then win and the "video"
+                // would be audio. [height] keeps only formats that have a picture.
                 "-f",
-                if (cap.isEmpty()) "bv*+ba/b" else "bv*$cap+ba/b$cap/bv*+ba/b",
+                when {
+                    cap.isNotEmpty() -> "bv*$cap+ba/b$cap/bv*+ba/b"
+                    smallest -> "bv*[height]+ba/b[height]/bv*+ba/b"
+                    else -> "bv*+ba/b"
+                },
                 "-S",
                 if (smallest) "+res,vcodec:h264,acodec:aac,+size" else "vcodec:h264,res,acodec:aac",
                 "--merge-output-format", "mp4",

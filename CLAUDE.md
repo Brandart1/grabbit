@@ -18,7 +18,7 @@ An Android app that videos can be shared into from TikTok, Instagram (Reels) and
    - Whether to also keep a copy in the gallery or Downloads folder.
    - Optionally a paste-a-link field and a short history of downloads.
 4. **Errors** (private video, unsupported site, no network) are shown as a clear message, not a crash.
-5. **Licence and privacy:** GPLv3, no ads, no analytics or trackers, no account. Downloads go directly from the device to the site, with no own server.
+5. **Licence and privacy:** GPLv3, no ads, no analytics or trackers, no account. Downloads go directly from the device to the site. Our own Worker `grabbit-api` (Cloudflare) only resolves links (TikTok for now); it sees the shared link but never the video, keeps no logs, and the app falls back to on-device yt-dlp.
 
 ## Technical direction (proposal, to confirm with the user)
 - **Downloader:** yt-dlp (it covers TikTok, Instagram and YouTube and is maintained) via the library `youtubedl-android` (JunkFood02/yausername). It bundles Python, yt-dlp and ffmpeg for Android and can update yt-dlp at runtime. Sites change often, so **a yt-dlp self-update in the app is essential**. Format conversion or merging (e.g. YouTube's separate video and audio streams to MP4) needs its ffmpeg module.
