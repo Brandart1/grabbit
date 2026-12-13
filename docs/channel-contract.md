@@ -146,22 +146,28 @@ skip yt-dlp when possible:
 - Native download, first try: **own parallel HLS download** (`DownloadService.downloadSectionHls`, `HlsSection`, `Hls.kt`,
   `HlsAssembler`) for mp4/webm/m4a when the info (cached, else one `yt-dlp -J`) has HLS formats:
   - yt-dlp picks the formats from the cached info with the same rules as below (`--load-info-json … --simulate --print
-    %(format_id)s` + `Formats.sectionSelection`, e.g. `270+234-20`). Accepted: one HLS H.264 video + one HLS audio (m4a: one HLS
-    audio); anything else (VP9/AV1 HLS = fMP4, DASH, muxed TS) → next path.
-  - YouTube's HLS (checked 2026-12): VOD media playlists without EXT-X-MAP/keys; video segments are self-contained MPEG-TS (one
-    H.264 PES per frame, cut from the DASH file of the same quality, `slices=` byte ranges in the URL), audio segments are packed
-    ADTS AAC with an ID3 PRIV `com.apple.streaming.transportStreamTimestamp`; 3–7 s per segment, same durations in both lists.
-  - Both media playlists are fetched, the segments overlapping the window (section ± 3 s, by EXTINF times) are downloaded
-    **6 at a time** (OkHttp, both tracks in time order, 3 attempts each, 4xx other than 408/429 is final, cancel aborts the
-    calls), then muxed without re-encoding into one MP4/M4A with media3's `Mp4Muxer`.
-  - Time base (verified frame-exact by MD5 and sample-exact on the audio against a DASH download): video time of a frame =
-    TS PTS − (PTS − DTS of the first keyframe) (the reorder delay the DASH MP4 hides with an edit list, 0.04 s at 25 fps);
-    audio time = its ID3 timestamp + 1024 samples per frame. File time 0 = the first keyframe (its DTS in video time), audio
-    before it is dropped, so the section's range in the file is `range − windowStart` (`HlsTiming.cutRange`). Both tracks must
-    cover the whole section (unless the playlist ends first), else → next path.
+    %(format_id)s` + `Formats.sectionSelection`, e.g. `270+234-20`, for "max" e.g. `628+234`). Accepted: one HLS video
+    (H.264, H.265, VP9 or AV1; MPEG-TS or fragmented MP4) + one HLS audio (packed ADTS; m4a: one HLS audio); anything else
+    (DASH, muxed TS, fMP4 audio, other codecs) → next path.
+  - YouTube's HLS (checked 2026-12): VOD media playlists without keys. H.264 variants (144p–1080p): segments are
+    self-contained MPEG-TS (one H.264 PES per frame, cut from the DASH file of the same quality, `slices=` byte ranges in the
+    URL). VP9 variants (602–628, up to **2160p60**; HDR 636–642): fragmented MP4, an `EXT-X-MAP` init segment (`ftyp`+`moov`,
+    timescale 1000, no edit list) and `moof`+`mdat` fragments whose `tfdt` is the playlist time, each starting with a
+    keyframe. Nothing above 1080p is H.264; AV1 is DASH only. Audio segments are packed ADTS AAC with an ID3 PRIV
+    `com.apple.streaming.transportStreamTimestamp`; 3–7 s per segment, same durations in all lists.
+  - Both media playlists are fetched, the segments overlapping the window (section ± 3 s, by EXTINF times) plus the init
+    segment are downloaded **6 at a time** (OkHttp, both tracks in time order, 3 attempts each, 4xx other than 408/429 is
+    final, cancel aborts the calls), then the section is written straight from the segments (copy cut, see "Cut"; no
+    intermediate file).
+  - Time base ("video time", verified frame-exact by MD5 and sample-exact on the audio against a DASH download): TS video:
+    a frame's time = TS PTS − (PTS − DTS of the first keyframe); fMP4 video: its time as media3's FragmentedMp4Extractor
+    reads it (`tfdt` + composition offset; checked against the H.264 variant of the same video: same frames at the same
+    times); audio = its ID3 timestamp + 1024 samples per frame. Both tracks must cover the whole section (unless the
+    playlist ends first; 50 ms slack at the start), else → next path.
   - Progress: `running` with bytes over the estimated total (segment size from YouTube's `slices`, else duration × bitrate,
-    corrected by the sizes of finished segments; never goes backwards), ETA from an EMA of the speed, none in the first 3 s;
-    `processing` while muxing; then the usual cut. A 401–410 answer also deletes the cached info.
+    corrected by the sizes of finished segments, init segments counted apart; never goes backwards), ETA from an EMA of
+    the speed, none in the first 3 s; then `clipping` with 0..100 while the section is written. A 401–410 answer also
+    deletes the cached info.
   - **Any** failure → files deleted, state back to `fetching`, the yt-dlp section download below.
 - Native download, second try (`DownloadService.downloadSection`, `Sections.kt`, `Formats.sectionArgs`): yt-dlp downloads **only the
   section plus 3 s before and after** (start clamped to 0; an end past the video's end is harmless) with
@@ -169,7 +175,7 @@ skip yt-dlp when possible:
   keyframe before `a` and, in MP4, hides that pre-roll with an edit list, so time 0 of the file is exactly `a`
   (verified frame- and sample-exact against full downloads; media3's Mp4Extractor applies the edit list the same way).
   The cut range is therefore shifted by `a`. Format choice for video sections (mp4 and webm): H.264 first up to the quality
-  (YouTube has it up to 1080p; "max" stays resolution first), **HLS video preferred** (YouTube throttles ffmpeg's single
+  (YouTube has it up to 1080p; "max" stays resolution first, i.e. YouTube's VP9 HLS up to 2160p), **HLS video preferred** (YouTube throttles ffmpeg's single
   open-ended request for a DASH file to ~1.8× playback speed; HLS is fetched per segment), AAC audio, merged to MP4.
   MP3: constant bitrate 192K, or 96K for `smallest`.
   Uses the cached info with `--load-info-json` when there is one.
@@ -178,18 +184,32 @@ skip yt-dlp when possible:
   (`private`, `unavailable`, `login_required`, `network`, `storage`) and cancel are reported directly. TikTok via the
   Worker always downloads the whole file.
 - Cut (`DownloadService.cutSection`, `Clipper.kt`), without yt-dlp/ffmpeg; the downloaded file is deleted and replaced by
-  the section:
-  - SDR H.264/H.265 in MP4 (`TrimPlan`) → Transformer **trim optimization**
-    (`experimentalSetTrimOptimizationEnabled(true)`, same video codec, `HDR_MODE_KEEP_HDR`, no effects): only the frames from
-    the cut to the next keyframe are re-encoded, the rest is copied; still exact. If it fails, the full re-encode below runs.
-    Transformer itself falls back to a full re-encode (same codec) when the keyframes don't allow it (e.g. no keyframe
-    before the end). H.265 sections therefore stay H.265.
-  - other video (VP9/AV1 "max" or webm, mkv fallback, HDR) → Transformer with a `ClippingConfiguration`; video re-encoded to
-    H.264 (HDR tone-mapped to SDR), audio to AAC, in **MP4**. A start after 0 always re-encodes, so the cut is exact.
-    **WebM sections are therefore MP4** (the Grab page says so; history `format` is `mp4`).
-- Progress: state `running` during the section download (UI: "Downloading section…"), then `clipping` ("Cutting…").
-  - m4a → Transformer, audio only, AAC in M4A.
+  the section. Own HLS sections come out cut already.
+  - **Copy cut first** (`CopyCutter`, `SectionWriter`, `SectionCut.kt`) for video and M4A, from MP4, fragmented MP4 or
+    Matroska/WebM (read with media3's extractors): no re-encode, any codec MP4 holds (H.264, H.265, VP9, AV1, AAC, Opus).
+    Video samples from the **last keyframe at or before the start** through the last sample (decode order) that shows before
+    the end (a B-frame reference that shows later is kept, hidden by the edit); audio from the frame holding the start plus
+    ≤ 50 ms preroll to the last frame starting before the end. Times are shifted so the start is 0; samples before it get
+    negative times and media3's `Mp4Muxer` (1.9.2) writes an **MP4 edit list** for them (`elst` media_time = how far
+    before the start the track begins, the same as ffmpeg's stream copy). `Mp4Durations` then sets every edit, track and
+    the movie duration to the section's length (exact end) and adds a plain edit (media_time 0) to a track that has none
+    (keyframe exactly at the start), growing `moov` only into the muxer's `free` box or at the end of the file, so no
+    sample offset moves. VP9 from WebM without CodecPrivate gets its `vpcC` from the first keyframe header (`Vp9Config`);
+    the Opus header is rewritten as a correct big-endian `dOps` (`OpusConfig`; media3's muxer copies it as is). Output
+    MP4 (M4A for m4a; **WebM sections are MP4**, history `format` `mp4`).
+    Verified on the homelab: ffmpeg decodes exactly the frames of an accurate re-trim of the input (MD5, 7500 frames of
+    1080p H.264 with B-frames, 4K VP9, WebM VP9), AAC packets byte-identical and the decoded audio within one sample;
+    ffprobe and players see the section's length; media3's Mp4Extractor reports the keyframe at −(start − keyframe) and
+    the start frame/audio at 0 (audio preroll trimmed sample-exactly as gapless delay).
+    Players that ignore MP4 edit lists (a few) show up to one GOP (a couple of seconds) before the start.
+  - If the copy cut can't be done (other container or codec, encrypted, the file doesn't cover the section, any error):
+    the old Transformer path. SDR H.264/H.265 in MP4 (`TrimPlan`) → **trim optimization**
+    (`experimentalSetTrimOptimizationEnabled(true)`, same video codec, `HDR_MODE_KEEP_HDR`): only the frames from the cut to
+    the next keyframe are re-encoded; if it fails, the full re-encode: video to H.264 (HDR tone-mapped to SDR), audio
+    to AAC, in MP4.
   - mp3 → `Mp3Cutter` (frame copy, no re-encode; within half a frame ≈ 13 ms; Xing/Info frame dropped, ID3 tags kept).
+- Progress: state `running` during the section download (UI: "Downloading section…"), then `clipping` ("Cutting…", 0..100;
+  a copy cut takes about a second per few hundred MB on the homelab).
 - File name: the download's name plus the range, e.g. `Title_id_0m42s-1m10s.mp4` (`Clips.fileName`).
 - The history entry has `clipStartMs`/`clipEndMs`; the History page shows "Section 0:42–1:10".
 
@@ -239,15 +259,17 @@ The service owns the result of every download:
   median of the last 5 values, then an EMA with a 5 s time constant that counts down between updates; none in the first 3 s of
   each stream).
 - Timing log: `adb logcat -s GrabbitTiming` shows one line per phase (`info`, `info-cache hit|miss`, `select formats=…`,
-  `hls-playlists`, `hls-download segments= bytes= workers=`, `hls-mux`, `hls-section`, `hls-section-failed reason=…`,
-  `ytdlp-section`, `ytdlp-download cachedInfo=`, `cut`, `task state= path= format= quality=`) with durations in ms. Never
-  links, titles or file names.
+  `hls-playlists`, `hls-download segments= bytes= workers=`, `hls-cut path=copy codec= videoFrames= audioFrames= bytes=`,
+  `hls-section`, `hls-section-failed reason=…`, `ytdlp-section`, `ytdlp-download cachedInfo=`,
+  `cut path=copy|transformer-trim|transformer|mp3 sectionMs= bytes=`, `cut-copy-failed reason=…`,
+  `task state= path= format= quality=`) with durations in ms. Never links, titles or file names.
 - Extra PlatformException codes: `bad_args`, `file_missing`, `no_app`, `native_error`, `busy`.
 - keepCopy on Android 7–9 asks for WRITE_EXTERNAL_STORAGE. If denied, or if the copy fails, `done` arrives with `savedUri: null`
   and `copyError` set (not an error).
 - JVM unit tests for `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`, `ClipRange`, `Clips`, `InfoJson`, `Mp3Cutter`, `TikTok`,
-  `Hls`/`TsDemuxer`/`Adts`/`HlsTiming`/`HlsAssembler`/`HlsSection.plan` (small ffmpeg-made TS/ADTS fixtures, the result read back with
-  media3's Mp4Extractor; `src/test/java/android/...` holds JVM stand-ins for TextUtils/Pair/SparseArray), `EtaEstimator`,
+  `Hls`/`TsDemuxer`/`Adts`/`HlsTiming`/`HlsAssembler`/`HlsSection.plan`, `VideoTrim`/`AudioTrim`/`CopyCutter`/`Mp4Durations`/
+  `Vp9Config`/`OpusConfig` (small ffmpeg-made TS/ADTS/MP4/WebM fixtures, results read back with media3's Mp4Extractor; `src/test/java/android/...` holds JVM stand-ins for TextUtils/Pair/SparseArray), `EtaEstimator`,
   `EtaSmoother`, `SizeEstimate`, `InfoCache`: `cd android && ./gradlew :app:testDebugUnitTest`. Manual checks against real segments
-  or YouTube: `HlsSampleTest` and `HlsSectionTest.liveDownload` (environment variables in their docs; skipped otherwise).
+  or YouTube: `HlsSampleTest`, `HlsSectionTest.liveDownload`, `CopyCutTest.manualCut`/`manualProbe` (environment variables
+  in their docs; skipped otherwise).
 - Worker tests: `cd server && node --test`.
