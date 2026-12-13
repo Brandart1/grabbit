@@ -25,7 +25,7 @@ Both sides must match this file. Change it together with the code.
 | `shareFiles` | `{paths: List<String>, mimeTypes: List<String>}` | `null`; one share sheet for several files (`ACTION_SEND_MULTIPLE`, FileProvider URIs, type = the common MIME type: the type itself when all are equal, `image/*` or `video/*` when they share the top level, else `*/*`; `Formats.commonMime`). Used for Instagram posts. Errors like `shareFile` (`file_missing` if any file is gone). |
 | `openFile` | `{path: String, mimeType: String}` | `null`; `ACTION_VIEW` (used from history) |
 | `fileExists` | `{path: String}` | `bool` |
-| `getHistory` | – | `String` JSON array, newest first, of `{title, url, path, mimeType, format, date, clipStartMs?, clipEndMs?, files?, thumbnail?}` (`date` = local ISO-8601 without zone; `clipStartMs`/`clipEndMs` only for a section, in ms). Instagram posts with pictures: **one** entry per post, `files` = `[{path, mimeType}]` of all items in order (`path` = the first, `mimeType` = their common type), `format` = the image format (`jpg`/`png`/`webp`), `thumbnail` = path of the first picture. Dart opens/shares such an entry with `shareFiles` (all items). The history is owned and written by the native side. |
+| `getHistory` | – | `String` JSON array, newest first, of `{title, url, path, mimeType, format, date, clipStartMs?, clipEndMs?, files?, thumbnail?, width?, height?, videoCodec?, audioKbps?, quality?}` (`date` = local ISO-8601 without zone; `clipStartMs`/`clipEndMs` only for a section, in ms). Since 2.0.0-alpha.8 the native side records what the file really is (`MediaFacts.probe`, MediaExtractor on the finished file, whichever path made it): `width`/`height` (pixels) and `videoCodec` (`H.264`, `H.265`, `VP9`, `AV1`, …) for video, `audioKbps` for audio-only files (the track's bitrate, else size × 8 / length, snapped to 8 kbps steps when within 2), and `quality` = the quality setting of the grab (`max`/`best`/`1080`/`720`/`smallest`; video formats only). Picture posts have none. History shows `MP4 · 2160p VP9 · Max` / `M4A · 128 kbps` (resolution = the short side; settings `1080`/`720` as `≤1080p`/`≤720p`); older entries keep "MP4 video". Instagram posts with pictures: **one** entry per post, `files` = `[{path, mimeType}]` of all items in order (`path` = the first, `mimeType` = their common type), `format` = the image format (`jpg`/`png`/`webp`), `thumbnail` = path of the first picture. Dart opens/shares such an entry with `shareFiles` (all items). The history is owned and written by the native side. |
 | `removeHistory` | `{path: String}` | `String` the new history JSON |
 | `showToast` | `{message: String}` | `null`; a system toast (stays visible over the share sheet) |
 | `updateYtDlp` | – | `String` `"updated"` \| `"up_to_date"` (manual button, always checks); throws `PlatformException(code: "update_failed")`, or `code: "busy"` while a download (or another update) is running |
@@ -74,7 +74,9 @@ Broadcast stream of maps, one per state change / progress tick:
                            // notification was posted; Dart must not open the share sheet then
   errorCode: "private" | "unavailable" | "unsupported" | "network" | "login_required" | "storage"
            | "clip_failed" | "export_failed" | "file_missing" | "cancelled" | "unknown" | null,
-  errorMessage: String?    // raw last line(s) from yt-dlp, for a "details" expander
+  errorMessage: String?,   // raw last line(s) from yt-dlp, for a "details" expander
+  overTarget: bool,        // smaller copy fetched again: even the smallest sensible version (≈ 360p) is over the target
+  expectedBytes: int       //   … and its estimated size (0 = unknown / not applicable)
 }
 ```
 "queued" = registered, waiting for a slot of the worker pool (`waiting: true`) or about to start (`waiting: false`; Dart shows
@@ -83,6 +85,7 @@ Broadcast stream of maps, one per state change / progress tick:
 "processing" = yt-dlp finished downloading, ffmpeg merging/converting.
 "clipping" = only for a section: the finished download is being cut (progress 0..100 when known), see "Sections".
 "converting" = only for a smaller copy (`startSmallCopy`): re-encoding (progress 0..100 when known), see "Smaller copies".
+A smaller copy that is fetched again from the site goes through `fetching` → `running` (→ `clipping` for a section) instead.
 
 ### Error codes
 Checked in this order (first match wins) on yt-dlp's output, in `Errors.code` (`Formats.kt`); texts in `friendlyError` (`lib/models.dart`):
@@ -141,8 +144,55 @@ host = the part before the first `/`, `?` or `#`, without user info (`…@`), po
 
 ## Instagram posts
 yt-dlp saves no pictures, so `/p/` links (kind `instagram_post`) go through our own extractor on the phone first
-(`Instagram.kt` pure and JVM-tested, `InstagramClient.kt` network). No login, no stored cookies (the cookies Instagram sets are
-kept in memory for one extraction). The request shape is yt-dlp's (`yt_dlp/extractor/instagram.py`, InstagramIE, logged-out
+(`Instagram.kt` pure and JVM-tested, `InstagramWebView.kt` + `InstagramClient.kt` on the phone). No login.
+
+### Hidden WebView (first, since 2.0.0-alpha.8)
+The 2.0.0-alpha.7 phone test got only `login_required` from the native requests below (OkHttp has no browser TLS fingerprint;
+yt-dlp itself needs curl-cffi impersonation for the GraphQL step), while yt-dlp's reels still worked. So `InstagramClient.post`
+first loads the post page in a **hidden WebView** (`InstagramWebView.read`, blocking, not on the main thread):
+- Created on the main looper with the **application context** (works from the service, no window, no activity), laid out
+  off-screen at 1080×2280, `onResume`/`resumeTimers`. JavaScript and DOM storage on; images not loaded (`blockNetworkImage`, the
+  links are in the page); no cache (`LOAD_NO_CACHE`); no file/content access, no pop-ups; navigation only to `https://*.instagram.com`
+  (no app links / `intent:`).
+- User agent: WebView's default minus its markers (`; wv`, `Version/4.0`, `Build/…`; `Instagram.chromeUserAgent`), i.e. what
+  Chrome on the same phone sends — the common practice; a desktop UA would get the desktop page and not match the fingerprint.
+  `X-Requested-With: <package>` off where WebView supports it (`androidx.webkit` `REQUESTED_WITH_HEADER_ALLOW_LIST`).
+- Loads `https://www.instagram.com/p/<shortcode>/`. A **document-start script** (`HOOK_SCRIPT`, `androidx.webkit`
+  `addDocumentStartJavaScript`; injected in `onPageStarted` where unsupported) keeps the page's own XHR/fetch answers that
+  contain one of the media keys (max 30). Once the page finished (or 4 s after the load began), every 0.7 s `PAGE_SCRIPT`
+  (evaluateJavascript) reports `{path, loginForm, notFound, scripts, captured, dom}`: the page's `<script type="application/json">`
+  texts and the captured answers that mention the shortcode and one of `xdt_api__v1__media__shortcode__web_info`,
+  `xig_polaris_media`, `shortcode_media`, `carousel_media`, `image_versions2`, `video_versions`, plus the `<img>` (src, srcset,
+  alt) and `<video>` of the post's `<article>` (else `<main>`).
+- `Instagram.checkPage` (JVM-tested, `InstagramWebPageTest`): path `/accounts/login`, `/challenge`, `/accounts/suspended`,
+  `/accounts/emailsignup` → **login wall** (`login_required`, the existing message). JSON (scripts first, then captured; `for (;;);`
+  prefix and one-object-per-line answers handled) through `Instagram.find(json, shortcode)`: `xig_polaris_media.if_not_gated_logged_out`,
+  `xdt_api__v1__media__shortcode__web_info.items[0]` (gallery-dl's shape), `xdt_shortcode_media`/`shortcode_media`, else any media
+  object (`carousel_media`, `image_versions2`, `video_versions`, `edge_sidecar_to_children`, `display_resources`, `display_url`,
+  `video_url`) whose `code`/`shortcode` is the post — objects of other posts (related posts on the page) are skipped. Parsed by
+  `Instagram.parse` as before. "Page isn't available" → `unavailable`. **DOM fallback** only when no JSON showed up 5 s after the
+  page finished: the largest `srcset` candidate of each picture ≥ 320 px wide on Instagram's CDN (avatars "… profile picture"
+  skipped, the same picture once), `<video>` with an https CDN source (blob: skipped); no caption (title = shortcode), and
+  carousel slides that are not in the DOM yet are missing.
+- Timeout **20 s** → `login_required` ("showed no post data", or "only to logged-in users" when a login form / only the gated
+  object was seen); page never loaded → IOException (`network`); main-frame error → `network`, HTTP 404/410 → `unavailable`,
+  401/403/429 → `login_required`. Cancel stops the polling (download task's cancel flag).
+- One page at a time (lock); the post cache is checked again inside it, so `getPostInfo` and the download that follows share one
+  page load. Afterwards the WebView is destroyed and **the app's WebView cookies, web storage and cache are cleared** (Grabbit has
+  no other WebView): nothing from Instagram stays on the phone and every grab looks like a first visit, like yt-dlp's cookie-less
+  requests. Not measured whether keeping the cookies would help against Instagram's anonymous limit.
+- Logcat tag `GrabbitInstagram` (no links, no titles): `webview: created (document-start hook on|off)`, `webview: loading the
+  post page`, `webview: page finished (post|login|home|other)`, `webview: page failed to load (error N)`, `webview: page answered
+  HTTP N`, `webview: poll N scripts= xhr= dom= loginHint=` (when the counts change), `webview: found the post via script|xhr|dom
+  items= images=`, `webview: login page`, `webview: post not available`, `webview: timeout after N polls (…)`,
+  `webview: destroyed, cookies/storage/cache cleared`, `post: webview gave up (<code>)`, `post: native requests`,
+  `post: native requests gave up (<code>)`; timing lines `instagram-webview`, `instagram-post via=webview|native items= images=`.
+- No WebView (`InstagramWebView.Unavailable`), timeout or nothing found → the native requests below; the login page or
+  `unavailable` from the WebView → reported at once (the native requests would see the same). Both failing → the WebView's
+  reason. Then, as before, yt-dlp is tried for video-only posts.
+
+### Native requests (fallback)
+No stored cookies (the cookies Instagram sets are kept in memory for one extraction). The request shape is yt-dlp's (`yt_dlp/extractor/instagram.py`, InstagramIE, logged-out
 path, 2026.12.12; Unlicense, credited in the code), with a desktop Chrome User-Agent:
 1. `GET https://www.instagram.com/` → LSD token (`<script id="__eqmc">` JSON key `l`, else `["LSD",[],{"token":"…"}`).
 2. `GET /api/v1/web/get_ruling_for_content/?content_type=MEDIA&target_id=<media id>` with `X-IG-App-ID: 936619743392459`,
@@ -182,8 +232,8 @@ path, 2026.12.12; Unlicense, credited in the code), with a desktop Chrome User-A
   on Share (`ACTION_SEND_MULTIPLE`). The Grab page: once `getPostInfo` says the post has pictures, the format choice becomes
   JPG / PNG / WebP (per-grab, default from Settings), no quality chips, no section ("Posts with pictures are saved whole.").
 - Not verified live from the homelab (2026-12-13): Instagram answered the GraphQL query and the post page with its logged-out
-  HTML shell, no post data (datacenter IP; curl's TLS). On the phone, yt-dlp (also without TLS impersonation, so it skips step 3)
-  reads posts from the post page; the extractor does the same as fallback.
+  HTML shell, no post data (datacenter IP; curl's TLS). The WebView path can't run here either (no device); its parsing is tested
+  against made-up fixtures shaped like the page data yt-dlp and gallery-dl read.
 
 ## TikTok photo slideshows
 - The app asks the Worker with `images=1` (`WorkerClient.resolve`); then a photo post answers `kind: "images"` with
@@ -338,7 +388,28 @@ skip yt-dlp when possible:
   `done` (not `notified`) opens the share sheet (`shareFile`, `video/mp4`) and closes. The share pop-up does not offer it.
 - Native (`DownloadService.runSmallCopy`, `SmallCopy.kt`): output `<name>_small.mp4` **next to the original** (the original is
   never changed); a copy newer than the original is reused at once. A source that is already H.264 MP4 with AAC (or no)
-  sound, ≤ 1080 short side and ≤ the target is shared as is (`done` with the original's path). Otherwise media3 Transformer:
+  sound, ≤ 1080 short side and ≤ the target is shared as is (`done` with the original's path).
+- **Fetched again** (since 2.0.0-alpha.8; re-encoding a 1 h 4K VP9 video took far too long on the phone): when the History
+  entry of the original (looked up by path, `HistoryStore.find`) has a YouTube, TikTok or Instagram link
+  (`SmallCopy.canRedownload`), the copy is downloaded again in a version that fits, into a temporary folder, then moved to
+  `<name>_small.part.mp4` → `<name>_small.mp4`:
+  - yt-dlp sites: the info JSON (cached `getInfo`, else `yt-dlp -J`); `SmallCopy.pickFormats` (JVM-tested): H.264 video (≤ 1080
+    short side) with AAC sound (one format or video + audio), size = `filesize`/`filesize_approx` (scaled to a section) else
+    `tbr` × seconds; the highest resolution whose estimate is ≤ 95 % of the target (bigger estimate at equal resolution);
+    never below 360p while 360p or more exists; nothing fits → the smallest 360p (or the lowest available ≥ 360p) with
+    `overTarget`. Full video: yt-dlp `-f <ids> --merge-output-format mp4 --remux-video mp4 --load-info-json` (retried once without
+    the cached info). **Section** (History `clipStartMs`/`clipEndMs`): HLS formats only when the info has HLS (YouTube) → the own
+    HLS section path (`HlsSection`, parallel segments, cut while assembling at the same range); else yt-dlp `--download-sections`
+    with the chosen ids + the copy cut (`cutSection`) at the same range.
+  - TikTok: the Worker's MP4s with sound (`SmallCopy.pickTikTok`: H.264 first, ≤ 1080, size scaled to a section, highest that
+    fits, else the smallest with `overTarget`), downloaded from TikTok's CDN, a section copy-cut afterwards.
+  - Events: `fetching` → `running` (progress/ETA) → `clipping` (sections); `overTarget`/`expectedBytes` set as soon as the choice
+    is made. Dart's dialog shows "Finding a smaller version… / Downloading a smaller version… N % / Cutting the section…" and,
+    with `overTarget`, "This video is too long for 100 MB: the copy will be about N MB (360p)." (also as a SnackBar after the share).
+  - Any failure (no link, unsupported site, no H.264/AAC, network, yt-dlp, cut) → cleaned up, `overTarget` reset, and the
+    Transformer re-encode below runs (state `converting`). Cancel works in every step. Timing lines `small-copy-redownload
+    formats= short= full|hls|ytdlp-section|tiktok fits= bytes=` / `small-copy-redownload-failed reason=`, `small-copy how=redownload …`.
+- Re-encode (no link, other sites, or the re-download failed): media3 Transformer:
   H.264 + AAC in MP4, `Presentation.createForShortSide`, encoder bitrates from `SmallCopy.plan`, HDR tone-mapped to SDR,
   encoder fallback on. Partial output `<name>_small.part.mp4`, deleted on cancel/failure. Timing line `small-copy`.
 - `SmallCopy.plan` (JVM-tested, `SmallCopyTest`): budget = target × 8 × 0.95 / duration − audio (AAC 128 kbps, 96 kbps when
@@ -440,12 +511,14 @@ The service owns the result of every download:
   `hls-playlists`, `hls-download segments= bytes= workers=`, `hls-cut path=copy codec= videoFrames= audioFrames= bytes=`,
   `hls-section`, `hls-section-failed reason=…`, `ytdlp-section`, `ytdlp-download cachedInfo=`,
   `cut path=copy|transformer-trim|transformer|mp3 sectionMs= bytes=`, `cut-copy-failed reason=…`,
-  `task state= path= format= quality=`, `instagram-post items= images=`, `instagram-download items= images= format=`, `ytdlp-init` when yt-dlp/ffmpeg had to be unpacked first, `ytdlp-update-wait` when a
+  `task state= path= format= quality=`, `instagram-post via= items= images=`, `instagram-webview`, `small-copy how=`,
+  `small-copy-redownload …`, `instagram-download items= images= format=`, `ytdlp-init` when yt-dlp/ffmpeg had to be unpacked first, `ytdlp-update-wait` when a
   yt-dlp run waited for a yt-dlp update) with durations in ms. Never links, titles or file names.
 - Extra PlatformException codes: `bad_args`, `file_missing`, `no_app`, `native_error`, `busy`.
 - keepCopy on Android 7–9 asks for WRITE_EXTERNAL_STORAGE. If denied, or if the copy fails, `done` arrives with `savedUri: null`
   and `copyError` set (not an error).
-- JVM unit tests for `DownloadQueue` (persistence JSON, notification summary), `SmallCopy` (plan, cache),
+- JVM unit tests for `DownloadQueue` (persistence JSON, notification summary), `SmallCopy` (plan, cache, `pickFormats`,
+  `pickTikTok`, `canRedownload`), `MediaFacts` (codec names, kbps), `InstagramWebPageTest` (`checkPage`, srcset, user agent),
   `LinkKind` + `DownloadSettings.forKind`, `Instagram` (made-up fixtures in `src/test/resources/instagram/`)
   + `ImageFiles` + `TimedCache`, `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`, `ClipRange`, `Clips`, `InfoJson`, `Mp3Cutter`, `TikTok`,
   `Hls`/`TsDemuxer`/`Adts`/`HlsTiming`/`HlsAssembler`/`HlsSection.plan`, `VideoTrim`/`AudioTrim`/`CopyCutter`/`Mp4Durations`/
