@@ -1,0 +1,299 @@
+package io.github.brandart1.grabbit
+
+import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Own section downloader for HLS (YouTube): yt-dlp only picks the formats (from the
+ * cached info, [InfoCache]); this fetches the media playlists, takes the segments
+ * that overlap the window and downloads them [WORKERS] at a time, then
+ * [HlsAssembler] makes one MP4 (or M4A) and says where the section lies in it.
+ *
+ * Why: yt-dlp's `--download-sections` hands HLS to ffmpeg, which fetches the
+ * segments one after another; each costs a round trip plus a redirect, which on a
+ * phone dominates. Measured on the homelab for 4 min of a 1080p video (47 video + 47
+ * audio segments, 64.8 MB): one at a time 8.7 s + 6.4 s, 4 in parallel 3.9 s + 2.2 s,
+ * 6 in parallel 3.4 s + 1.7 s.
+ *
+ * Every failure is an exception; the caller then uses the yt-dlp section download.
+ */
+object HlsSection {
+    const val WORKERS = 6
+    private const val ATTEMPTS = 3
+
+    class Track(
+        val formatId: String,
+        val playlistUrl: String,
+        val headers: Map<String, String>,
+        val video: Boolean,
+        /** Bitrate in kbit/s from the info, for the size estimate before the first segment; 0 if unknown. */
+        val kbps: Double,
+    )
+
+    class Plan(val video: Track?, val audio: Track?, val title: String?, val id: String) {
+        val formatIds: String get() = listOfNotNull(video?.formatId, audio?.formatId).joinToString("+")
+    }
+
+    class Outcome(
+        val file: File,
+        /** The section's range inside [file]. */
+        val cut: ClipRange,
+        val result: HlsAssembler.Result,
+        val bytes: Long,
+        val segments: Int,
+    )
+
+    /**
+     * The tracks for [formatIds] (yt-dlp's choice, e.g. "270+234-20") in the info
+     * [json]. Throws [Hls.Unsupported] unless they are an HLS H.264 video + an HLS
+     * audio (or, with [audioOnly], one HLS audio).
+     */
+    fun plan(json: String, formatIds: String, audioOnly: Boolean): Plan {
+        val info = JSONObject(json)
+        val formats = info.optJSONArray("formats") ?: throw Hls.Unsupported("no formats")
+        val byId = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
+            .associateBy { it.optString("format_id") }
+        val parts = formatIds.trim().split('+').filter { it.isNotEmpty() }.map {
+            byId[it] ?: throw Hls.Unsupported("format $it not in the info")
+        }
+        fun track(f: JSONObject): Track {
+            if (!f.optString("protocol").startsWith("m3u8")) throw Hls.Unsupported("not HLS: ${f.optString("format_id")}")
+            val url = f.optString("url")
+            if (!url.startsWith("https://")) throw Hls.Unsupported("no https playlist")
+            val headers = mutableMapOf<String, String>()
+            f.optJSONObject("http_headers")?.let { h -> h.keys().forEach { k -> headers[k] = h.optString(k) } }
+            val vcodec = f.optString("vcodec", "none")
+            val isVideo = vcodec != "none" && vcodec.isNotEmpty() && vcodec != "null"
+            if (isVideo && !(vcodec.startsWith("avc1") || vcodec.startsWith("h264"))) {
+                throw Hls.Unsupported("video codec $vcodec")
+            }
+            if (isVideo && f.optString("acodec", "none").let { it != "none" && it != "null" && it.isNotEmpty() }) {
+                throw Hls.Unsupported("video with sound in one stream")
+            }
+            return Track(f.optString("format_id"), url, headers, isVideo, f.optDouble("tbr", 0.0).takeIf { !it.isNaN() } ?: 0.0)
+        }
+        val tracks = parts.map(::track)
+        val video = tracks.filter { it.video }
+        val audio = tracks.filter { !it.video }
+        if (audio.size != 1) throw Hls.Unsupported("needs one audio track")
+        if (audioOnly && video.isNotEmpty()) throw Hls.Unsupported("audio only expected")
+        if (!audioOnly && video.size != 1) throw Hls.Unsupported("needs one video track")
+        val title = info.optString("title").takeIf { it.isNotEmpty() && it != "null" }
+        return Plan(video.firstOrNull(), audio.single(), title, info.optString("id").ifEmpty { "video" })
+    }
+
+    val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
+
+    private class Job(val track: Int, val segment: Hls.Segment, val file: File)
+
+    /**
+     * Blocking. Downloads [window] (video time, margins included) for the section
+     * [range] into [dir] and assembles `<title>_<id>.mp4` (`.m4a` for audio only).
+     * [onBytes] gets (bytes so far, estimated total) from the download threads; the
+     * running calls are kept in [calls] so a cancel can abort them. Throws
+     * InterruptedException when [cancelled], [Hls.Unsupported] / IOException otherwise.
+     */
+    fun download(
+        plan: Plan,
+        range: ClipRange,
+        window: ClipRange,
+        dir: File,
+        calls: MutableSet<Call>,
+        cancelled: () -> Boolean,
+        http: OkHttpClient = client,
+        workers: Int = WORKERS,
+        onPhase: (String) -> Unit = {},
+        onBytes: (Long, Long) -> Unit,
+    ): Outcome {
+        val tracks = listOfNotNull(plan.video, plan.audio)
+        var t = Timing.now()
+        val pool = Executors.newFixedThreadPool(maxOf(workers, 1))
+        try {
+            val playlists = tracks.map { tr -> pool.submit(Callable { fetchPlaylist(http, tr, calls, cancelled) }) }
+                .map { unwrap(it, cancelled) }
+            Timing.log("hls-playlists", t, "tracks=${tracks.size}")
+
+            val startUs = window.startMs * 1000
+            val endUs = window.endMs * 1000
+            val selected = playlists.map { Hls.select(it, startUs, endUs) }
+            if (selected.any { it.isEmpty() }) throw Hls.Unsupported("window outside the playlist")
+            val reachesEnd = playlists.zip(selected).all { (p, s) -> s.last().index == p.segments.last().index }
+
+            val segDir = File(dir, "hls").apply { mkdirs() }
+            // Time order across both tracks, so the parts the cut needs first arrive first.
+            val jobs = selected.flatMapIndexed { k, segs ->
+                segs.map { s -> Job(k, s, File(segDir, "%d-%05d.%s".format(k, s.index, if (tracks[k].video) "ts" else "aac"))) }
+            }.sortedWith(compareBy({ it.segment.startUs }, { it.track }))
+            val estimate = SizeEstimate(
+                LongArray(jobs.size) { i ->
+                    val j = jobs[i]
+                    Hls.sizeHint(j.segment.uri).takeIf { it > 0 }
+                        ?: (tracks[j.track].kbps * 125 * j.segment.durationUs / 1_000_000).toLong()
+                },
+                IntArray(jobs.size) { jobs[it].track },
+            )
+            val report = {
+                val (d, tot) = synchronized(estimate) { estimate.done to estimate.total }
+                onBytes(d, tot)
+            }
+            report()
+            t = Timing.now()
+            val failure = AtomicReference<Throwable?>(null)
+            val stop = { cancelled() || failure.get() != null }
+            val futures = jobs.mapIndexed { i, job ->
+                pool.submit(Runnable {
+                    if (stop()) return@Runnable
+                    try {
+                        fetchSegment(http, tracks[job.track], job.segment.uri, job.file, calls, stop) { bytes, final ->
+                            synchronized(estimate) {
+                                if (bytes < 0) estimate.restart(i) else if (final) estimate.finished(i, bytes) else estimate.progress(i, bytes)
+                            }
+                            report()
+                        }
+                    } catch (e: Throwable) {
+                        if (failure.compareAndSet(null, e)) calls.forEach { it.cancel() }
+                    }
+                })
+            }
+            futures.forEach { runCatching { it.get() } }
+            if (cancelled()) throw InterruptedException("cancelled")
+            failure.get()?.let { throw it }
+            val bytes = synchronized(estimate) { estimate.done }
+            Timing.log("hls-download", t, "segments=${jobs.size} bytes=$bytes workers=$workers formats=${plan.formatIds}")
+
+            onPhase("mux")
+            t = Timing.now()
+            val ext = if (plan.video == null) "m4a" else "mp4"
+            val out = File(dir, TikTok.fileName(plan.title, plan.id, ext))
+            val files = jobs.groupBy { it.track }.mapValues { (_, js) -> js.sortedBy { it.segment.index }.map { it.file } }
+            val videoFiles = if (plan.video != null) files[0].orEmpty() else emptyList()
+            val audioFiles = files[if (plan.video != null) 1 else 0].orEmpty()
+            val result = HlsAssembler.assemble(videoFiles, audioFiles, out, cancelled)
+            segDir.deleteRecursively()
+            Timing.log("hls-mux", t, "videoFrames=${result.videoFrames} audioFrames=${result.audioFrames}")
+
+            val slack = if (reachesEnd) Long.MAX_VALUE / 4 else 0L
+            if (!result.covers(range.startMs * 1000, range.endMs * 1000, slack)) {
+                out.delete()
+                throw Hls.Unsupported("the segments don't cover the section")
+            }
+            return Outcome(out, HlsTiming.cutRange(range, result.windowStartUs), result, bytes, jobs.size)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    private fun <T> unwrap(f: Future<T>, cancelled: () -> Boolean): T = try {
+        f.get()
+    } catch (e: ExecutionException) {
+        if (cancelled()) throw InterruptedException("cancelled")
+        throw e.cause ?: e
+    }
+
+    private fun request(track: Track, url: String): Request {
+        val parsed = url.toHttpUrlOrNull() ?: throw Hls.Unsupported("bad URL")
+        if (!parsed.isHttps) throw Hls.Unsupported("not https")
+        return Request.Builder().url(parsed).apply {
+            track.headers.forEach { (k, v) -> if (k.isNotBlank() && v.isNotEmpty()) header(k, v) }
+        }.build()
+    }
+
+    /** HTTP errors that a retry won't fix (expired or refused URLs). */
+    class HttpError(val code: Int) : IOException("HTTP $code")
+
+    private fun <T> withRetries(stop: () -> Boolean, block: (attempt: Int) -> T): T {
+        var last: IOException? = null
+        for (attempt in 1..ATTEMPTS) {
+            if (stop()) throw InterruptedException("cancelled")
+            try {
+                return block(attempt)
+            } catch (e: HttpError) {
+                if (e.code in 400..499 && e.code != 408 && e.code != 429) throw e
+                last = e
+            } catch (e: IOException) {
+                if (stop()) throw InterruptedException("cancelled")
+                last = e
+            }
+            if (attempt < ATTEMPTS) Thread.sleep(500L * attempt)
+        }
+        throw last ?: IOException("failed")
+    }
+
+    private fun fetchPlaylist(http: OkHttpClient, track: Track, calls: MutableSet<Call>, cancelled: () -> Boolean): Hls.Playlist =
+        withRetries(cancelled) {
+            val call = http.newCall(request(track, track.playlistUrl))
+            calls.add(call)
+            if (cancelled()) call.cancel()
+            try {
+                call.execute().use { r ->
+                    if (!r.isSuccessful) throw HttpError(r.code)
+                    Hls.parsePlaylist(r.body?.string() ?: "", r.request.url.toString())
+                }
+            } finally {
+                calls.remove(call)
+            }
+        }
+
+    /** [onBytes]: (bytes, finished), or (-1, false) when a retry starts over. */
+    private fun fetchSegment(
+        http: OkHttpClient,
+        track: Track,
+        url: String,
+        dest: File,
+        calls: MutableSet<Call>,
+        stop: () -> Boolean,
+        onBytes: (Long, Boolean) -> Unit,
+    ) = withRetries(stop) { attempt ->
+        if (attempt > 1) onBytes(-1, false)
+        val part = File(dest.parentFile, dest.name + ".part")
+        val call = http.newCall(request(track, url))
+        calls.add(call)
+        if (stop()) call.cancel()
+        try {
+            call.execute().use { r ->
+                if (!r.isSuccessful) throw HttpError(r.code)
+                val body = r.body ?: throw IOException("empty response")
+                var done = 0L
+                body.byteStream().use { input ->
+                    part.outputStream().use { out ->
+                        val buf = ByteArray(1 shl 16)
+                        while (true) {
+                            if (stop()) throw InterruptedException("cancelled")
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            onBytes(done, false)
+                        }
+                    }
+                }
+                val expected = body.contentLength()
+                if (done == 0L || expected > 0 && done != expected) throw IOException("incomplete segment")
+                if (!part.renameTo(dest)) throw IOException("could not move the segment")
+                onBytes(done, true)
+            }
+        } catch (e: Throwable) {
+            part.delete()
+            throw e
+        } finally {
+            calls.remove(call)
+        }
+    }
+}
