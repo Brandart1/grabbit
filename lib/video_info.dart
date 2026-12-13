@@ -14,6 +14,7 @@ class VideoInfo {
     this.previewHeaders = const {},
     this.previewIsHls = false,
     this.isLive = false,
+    this.sizes = const {},
   });
 
   final String url;
@@ -30,6 +31,13 @@ class VideoInfo {
   final Map<String, String> previewHeaders;
   final bool previewIsHls;
   final bool isLive;
+
+  /// Rough size in bytes of the whole video (MP4) per [Quality.wire]; a quality
+  /// without an estimate is missing. See `sizes` in docs/channel-contract.md.
+  final Map<String, int> sizes;
+
+  /// Estimated bytes of the whole video at [q], or null when unknown.
+  int? sizeAt(Quality q) => sizes[q.wire];
 
   /// A section can be cut only from a video with a known length.
   bool get canSection => !isLive && durationMs != null && durationMs! >= minSectionVideoMs;
@@ -54,6 +62,10 @@ class VideoInfo {
         },
         previewIsHls: (m['previewIsHls'] as bool?) ?? false,
         isLive: (m['isLive'] as bool?) ?? false,
+        sizes: {
+          for (final e in ((m['sizes'] as Map?) ?? const {}).entries)
+            if (e.key is String && e.value is num && (e.value as num) > 0) e.key as String: (e.value as num).toInt(),
+        },
       );
 }
 

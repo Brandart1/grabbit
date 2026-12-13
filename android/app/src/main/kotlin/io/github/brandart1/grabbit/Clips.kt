@@ -103,6 +103,7 @@ object InfoJson {
             },
             "previewIsHls" to (preview?.optString("protocol")?.startsWith("m3u8") == true),
             "isLive" to live,
+            "sizes" to if (live) emptyMap() else SizeEstimates.of(o),
         )
     }
 
@@ -318,6 +319,79 @@ object Mp3Cutter {
             if (r < 0) throw EOFException("truncated ID3 tag")
             out.write(buf, 0, r)
             left -= r
+        }
+    }
+}
+
+/**
+ * Rough size of the whole video per quality ("max", "best", "1080", "720",
+ * "smallest"; MP4 video, picture + sound) from yt-dlp's `-J` JSON, for the Grab page's
+ * "this will be big" hint. It mimics [Formats.args] loosely: Max = highest resolution,
+ * then frame rate, H.264 before VP9 before the rest (yt-dlp's order differs in detail,
+ * so 4K can be off by ~20 %); the others = H.264 first, up to their height. Sizes are
+ * filesize / filesize_approx, else bitrate × duration. HLS variants only count when
+ * there is nothing else: their bitrate is a peak, ~3× YouTube's real size. Qualities
+ * without a known size are left out.
+ */
+object SizeEstimates {
+    private class F(val height: Int, val fps: Double, val codec: Int, val sdr: Boolean, val bytes: Long, val withSound: Boolean)
+
+    private fun codecRank(vcodec: String): Int = when {
+        vcodec.startsWith("avc") || vcodec.startsWith("h264") -> 0
+        vcodec.startsWith("vp09") || vcodec.startsWith("vp9") -> 1
+        else -> 2
+    }
+
+    private fun bytes(f: JSONObject, seconds: Double): Long {
+        fun num(k: String) = if (f.isNull(k)) Double.NaN else f.optDouble(k)
+        val size = num("filesize").takeIf { it > 0 } ?: num("filesize_approx").takeIf { it > 0 }
+        if (size != null) return size.toLong()
+        val tbr = num("tbr")
+        return if (tbr > 0 && seconds > 0) (tbr * 125 * seconds).toLong() else 0L
+    }
+
+    fun of(o: JSONObject): Map<String, Long> {
+        val seconds = o.optDouble("duration", 0.0).takeIf { !it.isNaN() } ?: 0.0
+        val list = o.optJSONArray("formats") ?: return emptyMap()
+        val all = (0 until list.length()).mapNotNull { list.optJSONObject(it) }
+            .filter { it.optString("ext") != "mhtml" }
+        fun has(f: JSONObject, k: String) = f.optString(k, "none").let { it != "none" && it.isNotEmpty() && it != "null" }
+        val hls = { f: JSONObject -> f.optString("protocol").startsWith("m3u8") }
+        // Real sizes (DASH/progressive) when there are any; HLS bitrates only otherwise.
+        val sized = all.filter { !hls(it) && bytes(it, seconds) > 0 }
+        val pool = if (sized.any { has(it, "vcodec") }) sized else all.filter { bytes(it, seconds) > 0 }
+        val videos = pool.filter { has(it, "vcodec") && it.optInt("height", 0) > 0 }.map {
+            F(
+                it.optInt("height"), it.optDouble("fps", 0.0).takeIf { f -> !f.isNaN() } ?: 0.0,
+                codecRank(it.optString("vcodec").lowercase()),
+                it.optString("dynamic_range", "SDR").let { d -> d == "SDR" || d.isEmpty() || d == "null" },
+                bytes(it, seconds), has(it, "acodec"),
+            )
+        }
+        if (videos.isEmpty()) return emptyMap()
+        val audios = pool.filter { !has(it, "vcodec") && has(it, "acodec") }
+        val aac = audios.filter { it.optString("acodec").startsWith("mp4a") }.ifEmpty { audios }
+        val bestAudio = aac.maxOfOrNull { bytes(it, seconds) } ?: 0L
+        val smallAudio = aac.minOfOrNull { bytes(it, seconds) } ?: 0L
+        fun total(f: F?, audio: Long) = f?.let { it.bytes + if (it.withSound) 0 else audio }
+
+        val sdr = videos.filter { it.sdr }.ifEmpty { videos }
+        val max = sdr.sortedWith(
+            compareByDescending<F> { it.height }.thenByDescending { it.fps }.thenBy { it.codec }.thenBy { it.bytes }
+        ).firstOrNull()
+        fun best(cap: Int?): F? {
+            val capped = sdr.filter { cap == null || it.height <= cap }.ifEmpty { listOf(sdr.minBy { it.height }) }
+            return capped.sortedWith(
+                compareBy<F> { it.codec != 0 }.thenByDescending { it.height }.thenByDescending { it.fps }.thenBy { it.bytes }
+            ).firstOrNull()
+        }
+        val smallest = sdr.sortedWith(compareBy<F> { it.height }.thenBy { it.codec }.thenBy { it.bytes }).firstOrNull()
+        return buildMap {
+            total(max, bestAudio)?.let { put("max", it) }
+            total(best(null), bestAudio)?.let { put("best", it) }
+            total(best(1080), bestAudio)?.let { put("1080", it) }
+            total(best(720), bestAudio)?.let { put("720", it) }
+            total(smallest, smallAudio)?.let { put("smallest", it) }
         }
     }
 }

@@ -15,7 +15,7 @@ Both sides must match this file. Change it together with the code.
 |---|---|---|
 | `getShareTask` | – | `null` when not a share launch, else `{url: String?, taskId: String?, event: Map?}`: `url` = the link found in the shared text (null → Dart shows "couldn't find a link"); `taskId` = the download the native side already started for it (null → Dart starts one with `startDownload`); `event` = that task's newest progress event (same map as on the EventChannel; it may already be `done`/`error`). Dart must listen to the EventChannel **before** calling this, so nothing is missed in between. |
 | `startDownload` | `{url: String, format: "mp4"\|"webm"\|"m4a"\|"mp3", quality: "max"\|"best"\|"1080"\|"720"\|"smallest", keepCopy: bool, clipStartMs: int?, clipEndMs: int?}` | `String` taskId. Download runs in a foreground service. The calling activity becomes the task's owner (see "Who presents the result"). `clipStartMs`/`clipEndMs` (both or neither; start ≥ 0, end − start ≥ 1000) = keep only that section, see "Sections"; else `PlatformException(code: "bad_args")`. The share pop-up never sends them. |
-| `getInfo` | `{url: String}` | `{title: String?, durationMs: int?, thumbnailUrl: String?, previewUrl: String?, previewHeaders: Map<String,String>?, previewIsHls: bool, isLive: bool}` for the Grab page, from `yt-dlp -J --no-playlist` with the same `--cache-dir` as downloads (waits while yt-dlp updates). `durationMs` is null for live/upcoming videos, unknown lengths and posts with several videos. `previewUrl` = a low-resolution (ideally 240–480p H.264, progressive before HLS) stream for the preview player, opened with `previewHeaders`; null if there is none (e.g. audio only). A newer `getInfo` call stops the running one, which then fails with code `cancelled`. The full `-J` JSON is kept for the download that follows (see "Info cache"). Errors: `PlatformException` whose code is an error code (see "Error codes") and whose message is yt-dlp's error line(s). |
+| `getInfo` | `{url: String}` | `{title: String?, durationMs: int?, thumbnailUrl: String?, previewUrl: String?, previewHeaders: Map<String,String>?, previewIsHls: bool, isLive: bool, sizes: Map<String,int>}` for the Grab page, from `yt-dlp -J --no-playlist` with the same `--cache-dir` as downloads (waits while yt-dlp updates). `durationMs` is null for live/upcoming videos, unknown lengths and posts with several videos. `previewUrl` = a low-resolution (ideally 240–480p H.264, progressive before HLS) stream for the preview player, opened with `previewHeaders`; null if there is none (e.g. audio only). `sizes` = rough bytes of the **whole** video as MP4 (picture + sound) per video quality (`max`, `best`, `1080`, `720`, `smallest`; a quality without an estimate is missing, empty for live videos and when nothing is known; `SizeEstimates` in `Clips.kt`): yt-dlp's filesize / filesize_approx, else bitrate × duration; HLS variants only when nothing else has a size (their bitrate is a peak, ~3× YouTube's real size); the format picked loosely like `Formats.args` (Max: highest resolution, then fps, H.264 before VP9 before the rest, SDR; the others: H.264 first up to their height; checked against yt-dlp's own choice on the two test videos, within 1 %). Dart scales it by a section's share of the length. `getWorkerInfo` sends no `sizes`. A newer `getInfo` call stops the running one, which then fails with code `cancelled`. The full `-J` JSON is kept for the download that follows (see "Info cache"). Errors: `PlatformException` whose code is an error code (see "Error codes") and whose message is yt-dlp's error line(s). |
 | `getWorkerInfo` | `{url: String}` | Same map as `getInfo`, for TikTok links only, from the `grabbit-api` Worker (see "TikTok via the Worker"); no yt-dlp. `previewUrl` = the smallest H.264 video (from `formats` or `videoOnly`; the preview needs no sound), `previewHeaders` = the Worker's download headers (User-Agent, Referer, Cookie). Errors: `unsupported` (not a TikTok link, or the Worker is turned off in this build), `worker_failed` (anything else). Dart (`PreferWorkerInfoSource`) then calls `getInfo`. |
 | `cancelDownload` | `{taskId: String}` | `null` |
 | `shareFile` | `{path: String, mimeType: String}` | `null`; opens the system share sheet (FileProvider URI) |
@@ -255,21 +255,32 @@ The service owns the result of every download:
   finished tasks is kept for `getShareTask`.
 - History: SharedPreferences file `grabbit`, key `history` (max 30 entries, one per file path). On first use the v1.0.0 history
   (`flutter.history` in `FlutterSharedPreferences`, written by Dart then) is imported.
-- For video+audio downloads, `progress` runs 0→100 once per stream, then `processing`. yt-dlp's ETA is smoothed (`EtaSmoother`:
-  median of the last 5 values, then an EMA with a 5 s time constant that counts down between updates; none in the first 3 s of
-  each stream).
+- Full yt-dlp downloads (`YtdlpProgress`): `progress` and `etaSeconds` cover **all** files of the download (YouTube: video,
+  then audio), not one stream at a time. yt-dlp runs with `--newline --progress-template "download:[download] GRABBIT
+  status|format_id|downloaded_bytes|total_bytes|total_bytes_estimate|eta"` and `--print-to-file before_dl:…` (the chosen
+  formats, duration, total size, bitrate and each requested format's filesize / filesize_approx / tbr) into the task's meta
+  folder. Expected total = sum over the requested formats (a file's own `total_bytes` replaces the estimate once known; a
+  format that only shows up in the progress is added); done = sum of `downloaded_bytes`. `progress` never goes backwards
+  (`MonotonicPercent`); the ETA is `EtaEstimator` on those bytes with the speed averaged over about the time so far
+  (`tauFraction` 1, at least 8 s), none in the first 3 s. Why: yt-dlp's ETA restarts at the audio file and is measured per
+  10 MB chunk of a DASH file, so it jumps several-fold at every chunk (recorded on the homelab: 37 s → 248 s → 37 s within
+  seconds for a 4K download); a slow (throttled) chunk on a phone moved the old smoothed ETA by minutes.
+  yt-dlp's own section download (ffmpeg, fallback) still uses yt-dlp's percent/ETA, smoothed (`EtaSmoother`: median of the
+  last 5 values, then an EMA with a 5 s time constant; none in the first 3 s of each stream).
 - Timing log: `adb logcat -s GrabbitTiming` shows one line per phase (`info`, `info-cache hit|miss`, `select formats=…`,
   `hls-playlists`, `hls-download segments= bytes= workers=`, `hls-cut path=copy codec= videoFrames= audioFrames= bytes=`,
   `hls-section`, `hls-section-failed reason=…`, `ytdlp-section`, `ytdlp-download cachedInfo=`,
   `cut path=copy|transformer-trim|transformer|mp3 sectionMs= bytes=`, `cut-copy-failed reason=…`,
-  `task state= path= format= quality=`) with durations in ms. Never links, titles or file names.
+  `task state= path= format= quality=`, `ytdlp-init` when yt-dlp/ffmpeg had to be unpacked first, `ytdlp-update-wait` when a
+  yt-dlp run waited for a yt-dlp update) with durations in ms. Never links, titles or file names.
 - Extra PlatformException codes: `bad_args`, `file_missing`, `no_app`, `native_error`, `busy`.
 - keepCopy on Android 7–9 asks for WRITE_EXTERNAL_STORAGE. If denied, or if the copy fails, `done` arrives with `savedUri: null`
   and `copyError` set (not an error).
 - JVM unit tests for `Formats`, `Errors`, `Urls`, `HistoryJson`, `UpdateClock`, `ClipRange`, `Clips`, `InfoJson`, `Mp3Cutter`, `TikTok`,
   `Hls`/`TsDemuxer`/`Adts`/`HlsTiming`/`HlsAssembler`/`HlsSection.plan`, `VideoTrim`/`AudioTrim`/`CopyCutter`/`Mp4Durations`/
   `Vp9Config`/`OpusConfig` (small ffmpeg-made TS/ADTS/MP4/WebM fixtures, results read back with media3's Mp4Extractor; `src/test/java/android/...` holds JVM stand-ins for TextUtils/Pair/SparseArray), `EtaEstimator`,
-  `EtaSmoother`, `SizeEstimate`, `InfoCache`: `cd android && ./gradlew :app:testDebugUnitTest`. Manual checks against real segments
+  `EtaSmoother`, `SizeEstimate`, `YtdlpProgress` (replays yt-dlp progress recorded on the homelab, `src/test/resources/progress/`),
+  `SizeEstimates` (formats of real `-J` output, `src/test/resources/info/`), `InfoCache`: `cd android && ./gradlew :app:testDebugUnitTest`. Manual checks against real segments
   or YouTube: `HlsSampleTest`, `HlsSectionTest.liveDownload`, `CopyCutTest.manualCut`/`manualProbe` (environment variables
   in their docs; skipped otherwise).
 - Worker tests: `cd server && node --test`.

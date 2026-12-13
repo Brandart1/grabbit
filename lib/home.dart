@@ -12,6 +12,7 @@ import 'clip_picker.dart';
 import 'download_flow.dart';
 import 'downloader.dart';
 import 'models.dart';
+import 'size_hint.dart';
 import 'theme.dart';
 import 'update_check.dart';
 import 'update_service.dart';
@@ -249,6 +250,7 @@ class _GrabPageState extends State<GrabPage> {
           _formatPicker(context),
           const SizedBox(height: 16),
           _partPicker(context),
+          ..._sizeHint(context),
           const SizedBox(height: 16),
           FilledButton.icon(
             onPressed: _flow.isRunning ? null : _grab,
@@ -302,6 +304,38 @@ class _GrabPageState extends State<GrabPage> {
         style: t.textTheme.bodySmall,
       ),
     ]);
+  }
+
+  /// "This will be big, Best is much smaller" with a one-tap switch to Best (non-blocking).
+  List<Widget> _sizeHint(BuildContext context) {
+    if (_infoUrl == null || _info == null || _info!.url != _infoUrl) return const [];
+    final hint = sizeHintFor(_info, _choice, section: _section && _canSection ? _range : null);
+    if (hint == null) return const [];
+    final t = Theme.of(context);
+    return [
+      const SizedBox(height: 12),
+      Container(
+        key: const Key('grab-size-hint'),
+        padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+        decoration: BoxDecoration(
+          color: t.colorScheme.secondaryContainer,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(children: [
+          Icon(Icons.schedule, size: 20, color: t.colorScheme.onSecondaryContainer),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(hint.message,
+                style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSecondaryContainer)),
+          ),
+          TextButton(
+            key: const Key('grab-use-best'),
+            onPressed: _flow.isRunning ? null : () => setState(() => _quality = Quality.best),
+            child: const Text('Use Best'),
+          ),
+        ]),
+      ),
+    ];
   }
 
   Widget _infoCard(BuildContext context) {

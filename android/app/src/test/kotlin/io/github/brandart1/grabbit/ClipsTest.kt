@@ -126,6 +126,58 @@ class ClipsTest {
         assertEquals(true, hlsOnly["previewIsHls"])
     }
 
+    // ---- SizeEstimates ----
+
+    private fun infoResource(name: String) =
+        JSONObject(javaClass.classLoader!!.getResource("info/$name.json")!!.readText())
+
+    private fun assertNear(expected: Long, actual: Long?, tolerance: Double = 0.01) {
+        assertTrue("expected ~$expected, got $actual", actual != null && Math.abs(actual - expected) <= expected * tolerance)
+    }
+
+    /**
+     * Formats of real `yt-dlp -J` output (2026-12, URLs dropped); expected = the sizes of
+     * what yt-dlp itself picks with [Formats.args] for each quality (`--simulate --print
+     * "%(format_id)s %(filesize,filesize_approx)s"`).
+     */
+    @Test
+    fun sizeEstimatesOf4kVideoMatchYtdlpsChoice() {
+        val s = SizeEstimates.of(infoResource("youtube-4k-5min"))
+        assertNear(948_007_326, s["max"]) // 315 (VP9 2160p60) + 140
+        assertNear(171_030_247, s["best"]) // 299 (H.264 1080p60) + 140
+        assertNear(171_030_247, s["1080"])
+        assertNear(99_303_105, s["720"]) // 298 + 140
+        assertNear(4_554_318, s["smallest"]) // 160 + 139
+        // The info map carries them for Dart.
+        assertEquals(s, InfoJson.parse(infoResource("youtube-4k-5min").toString())["sizes"])
+    }
+
+    @Test
+    fun sizeEstimatesOfHourLong1080pVideo() {
+        val s = SizeEstimates.of(infoResource("youtube-1080-1h"))
+        assertNear(1_164_460_389, s["max"]) // 137 + 140: Max = Best on a 1080p video
+        assertNear(1_164_460_389, s["best"])
+        assertNear(347_024_436, s["720"]) // 136 + 140
+    }
+
+    @Test
+    fun sizeEstimatesWithoutSizes() {
+        // Bitrate × duration when there is no file size; HLS bitrates only without anything else.
+        val hlsOnly = video(
+            format("hls-720", 720, "avc1", protocol = "m3u8_native").put("tbr", 2000).put("acodec", "mp4a.40.2"),
+        )
+        assertEquals(mapOf("max" to 31_350_000L, "best" to 31_350_000L, "1080" to 31_350_000L,
+            "720" to 31_350_000L, "smallest" to 31_350_000L), SizeEstimates.of(hlsOnly))
+        val mixed = video(
+            format("hls-1080", 1080, "avc1", protocol = "m3u8_native").put("tbr", 9000),
+            format("137", 1080, "avc1").put("filesize", 100_000_000),
+        )
+        assertEquals(100_000_000L, SizeEstimates.of(mixed)["max"])
+        // Nothing known, and live videos: no estimates.
+        assertEquals(emptyMap<String, Long>(), SizeEstimates.of(video(format("18", 360, "avc1"))))
+        assertEquals(emptyMap<String, Long>(), InfoJson.parse(video(format("18", 360, "avc1").put("filesize", 5)).put("is_live", true).toString())["sizes"])
+    }
+
     @Test
     fun audioOnlyHasNoPreview() {
         val info = InfoJson.parse(video(format("140", 0, "none", ext = "m4a")).toString())
