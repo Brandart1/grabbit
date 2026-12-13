@@ -22,6 +22,15 @@ String hostOf(String url) {
   return host.startsWith('www.') ? host.substring(4) : host;
 }
 
+/// TikTok links (any *.tiktok.com host) go to our Worker first; same rule as
+/// Kotlin's `TikTok.isTikTok`.
+bool isTikTokUrl(String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) return false;
+  final host = uri.host.toLowerCase();
+  return host == 'tiktok.com' || host.endsWith('.tiktok.com');
+}
+
 enum VideoFormat {
   mp4('mp4', 'MP4 video', false),
   webm('webm', 'WebM video', false),

@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 
 import 'clip.dart';
+import 'models.dart';
 
 /// What the Grab page knows about a link before downloading it.
 class VideoInfo {
@@ -67,24 +68,28 @@ class VideoInfoException implements Exception {
   String toString() => 'VideoInfoException($code, $message)';
 }
 
-/// Where video info comes from. Today that is yt-dlp on the device
-/// ([ChannelVideoInfoSource]); a different download backend can implement this
-/// without touching the UI.
+/// Where video info comes from: our TikTok Worker ([WorkerVideoInfoSource]) for
+/// TikTok links, yt-dlp on the device ([ChannelVideoInfoSource]) for everything
+/// else and as the fallback ([PreferWorkerInfoSource]). A different download
+/// backend can implement this without touching the UI.
 abstract class VideoInfoSource {
   /// Throws [VideoInfoException].
   Future<VideoInfo> getInfo(String url);
 }
 
+const _channel = MethodChannel('io.github.brandart1.grabbit/downloader');
+
 /// `getInfo` on the downloader channel (docs/channel-contract.md).
 class ChannelVideoInfoSource implements VideoInfoSource {
-  const ChannelVideoInfoSource();
+  const ChannelVideoInfoSource({this.method = 'getInfo'});
 
-  static const _method = MethodChannel('io.github.brandart1.grabbit/downloader');
+  /// The channel method: `getInfo` (yt-dlp) or `getWorkerInfo` (TikTok Worker).
+  final String method;
 
   @override
   Future<VideoInfo> getInfo(String url) async {
     try {
-      final m = await _method.invokeMapMethod<dynamic, dynamic>('getInfo', {'url': url});
+      final m = await _channel.invokeMapMethod<dynamic, dynamic>(method, {'url': url});
       if (m == null) throw const VideoInfoException('unknown');
       return VideoInfo.fromMap(url, m);
     } on PlatformException catch (e) {
@@ -92,5 +97,34 @@ class ChannelVideoInfoSource implements VideoInfoSource {
     } on MissingPluginException catch (e) {
       throw VideoInfoException('unknown', e.message);
     }
+  }
+}
+
+/// `getWorkerInfo`: TikTok links through the grabbit-api Worker (no yt-dlp).
+class WorkerVideoInfoSource extends ChannelVideoInfoSource {
+  const WorkerVideoInfoSource() : super(method: 'getWorkerInfo');
+}
+
+/// TikTok links ask [worker] first (fast); if that fails for any reason, or for
+/// any other link, [fallback] (yt-dlp) answers.
+class PreferWorkerInfoSource implements VideoInfoSource {
+  const PreferWorkerInfoSource({
+    this.worker = const WorkerVideoInfoSource(),
+    this.fallback = const ChannelVideoInfoSource(),
+  });
+
+  final VideoInfoSource worker;
+  final VideoInfoSource fallback;
+
+  @override
+  Future<VideoInfo> getInfo(String url) async {
+    if (isTikTokUrl(url)) {
+      try {
+        return await worker.getInfo(url);
+      } on VideoInfoException {
+        // Fall through to yt-dlp.
+      }
+    }
+    return fallback.getInfo(url);
   }
 }

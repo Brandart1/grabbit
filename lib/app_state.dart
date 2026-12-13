@@ -15,7 +15,7 @@ class AppState extends ChangeNotifier {
     this.store, {
     VideoInfoSource? info,
     FramePreviewFactory? previews,
-  })  : info = info ?? const ChannelVideoInfoSource(),
+  })  : info = info ?? const PreferWorkerInfoSource(),
         previews = previews ?? VideoPlayerFramePreview.new,
         settings = store.loadSettings() {
     reloadHistory();
