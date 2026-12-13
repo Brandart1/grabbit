@@ -98,6 +98,7 @@ abstract class GrabbitActivity : FlutterActivity() {
                 "startDownload" -> startDownload(call, result)
                 "getInfo" -> getInfo(call, result)
                 "getWorkerInfo" -> getWorkerInfo(call, result)
+                "getPostInfo" -> getPostInfo(call, result)
                 "cancelDownload" -> {
                     val taskId = call.argument<String>("taskId")
                         ?: return result.error("bad_args", "taskId missing", null)
@@ -106,6 +107,7 @@ abstract class GrabbitActivity : FlutterActivity() {
                 }
                 "shareFile" -> sendFile(call, result, view = false)
                 "openFile" -> sendFile(call, result, view = true)
+                "shareFiles" -> shareFiles(call, result)
                 "fileExists" -> {
                     val path = call.argument<String>("path")
                     result.success(path != null && File(path).isFile)
@@ -192,6 +194,23 @@ abstract class GrabbitActivity : FlutterActivity() {
             result.success(null)
         } catch (e: ActivityNotFoundException) {
             result.error("no_app", "No app can handle this file", null)
+        }
+    }
+
+    /** Several files at once (an Instagram post): ACTION_SEND_MULTIPLE. */
+    private fun shareFiles(call: MethodCall, result: MethodChannel.Result) {
+        val paths = call.argument<List<String>>("paths")
+        if (paths.isNullOrEmpty()) return result.error("bad_args", "paths missing", null)
+        val files = paths.map(::File)
+        val missing = files.firstOrNull { !it.isFile || !Storage.isInDownloads(this, it) }
+        if (missing != null) return result.error("file_missing", "File no longer exists: ${missing.path}", null)
+        val given = call.argument<List<String>>("mimeTypes")
+        val mimes = files.mapIndexed { i, f -> given?.getOrNull(i) ?: Formats.mimeFor(f) }
+        try {
+            startActivity(FileShare.chooser(this, files, mimes))
+            result.success(null)
+        } catch (e: ActivityNotFoundException) {
+            result.error("no_app", "No app can handle these files", null)
         }
     }
 
@@ -289,6 +308,31 @@ abstract class GrabbitActivity : FlutterActivity() {
                 main.post { result.success(info) }
             } catch (e: Throwable) {
                 main.post { result.error("worker_failed", e.message ?: e.javaClass.simpleName, null) }
+            }
+        }
+    }
+
+    /**
+     * `getInfo` for Instagram post links (`/p/`) from our own extractor ([InstagramClient]),
+     * plus `imageCount` / `videoCount`. Errors: `unsupported` (not a post link), else the
+     * extractor's code (login_required, private, unavailable, network, unknown). Dart falls
+     * back to `getInfo` (yt-dlp) for posts without pictures and on any error.
+     */
+    private fun getPostInfo(call: MethodCall, result: MethodChannel.Result) {
+        val url = call.argument<String>("url")?.trim()
+        if (url.isNullOrEmpty()) return result.error("bad_args", "url missing", null)
+        if (Instagram.postShortcode(url) == null) {
+            return result.error("unsupported", "Not an Instagram post link", null)
+        }
+        Ytdl.io.execute {
+            try {
+                val info = Instagram.infoMap(InstagramClient.post(url))
+                main.post { result.success(info) }
+            } catch (e: Instagram.InstagramException) {
+                main.post { result.error(e.code, e.message, null) }
+            } catch (e: Throwable) {
+                val code = if (e is java.io.IOException) "network" else "unknown"
+                main.post { result.error(code, e.message ?: e.javaClass.simpleName, null) }
             }
         }
     }

@@ -78,15 +78,27 @@ object FlutterPrefs {
 object HistoryJson {
     const val MAX = 30
 
-    /** [clip]: the section of the video this file holds; null for the full video. */
+    /**
+     * [clip]: the section of the video this file holds; null for the full video.
+     * [files]: all files (path, mimeType) of an Instagram post, in order ([path] is the
+     * first); [thumbnail]: its first picture.
+     */
     fun entry(
         title: String, url: String, path: String, mimeType: String, format: String, date: String,
         clip: ClipRange? = null,
+        files: List<Pair<String, String>>? = null,
+        thumbnail: String? = null,
     ): JSONObject = JSONObject()
         .put("title", title).put("url", url).put("path", path)
         .put("mimeType", mimeType).put("format", format).put("date", date)
         .apply {
             if (clip != null) put("clipStartMs", clip.startMs).put("clipEndMs", clip.endMs)
+            if (files != null) {
+                put("files", JSONArray().apply {
+                    files.forEach { (p, m) -> put(JSONObject().put("path", p).put("mimeType", m)) }
+                })
+            }
+            if (thumbnail != null) put("thumbnail", thumbnail)
         }
 
     private fun parse(json: String?): List<JSONObject> = runCatching {
@@ -135,10 +147,12 @@ object HistoryStore {
     fun add(
         context: Context, title: String, url: String, path: String, mimeType: String, format: String,
         clip: ClipRange? = null,
+        files: List<Pair<String, String>>? = null,
+        thumbnail: String? = null,
     ) {
         // Local time without a zone, like Dart's DateTime.now().toIso8601String().
         val date = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US).format(Date())
-        val entry = HistoryJson.entry(title, url, path, mimeType, format, date, clip)
+        val entry = HistoryJson.entry(title, url, path, mimeType, format, date, clip, files, thumbnail)
         prefs(context).edit().putString(KEY, HistoryJson.add(json(context), entry)).apply()
     }
 

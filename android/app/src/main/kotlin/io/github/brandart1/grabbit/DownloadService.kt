@@ -84,6 +84,11 @@ class DownloadService : Service() {
         var fullPercent = MonotonicPercent()
         /** Which download path delivered the file, for the timing log. */
         @Volatile var path = "none"
+        /**
+         * Why the Instagram post extractor could not read the post (it then hands over to
+         * yt-dlp); reported instead of yt-dlp's error when yt-dlp fails too.
+         */
+        @Volatile var instagramError: Instagram.InstagramException? = null
 
     }
 
@@ -154,6 +159,8 @@ class DownloadService : Service() {
             state: String = task.state,
             filePath: String? = null,
             mimeType: String? = null,
+            files: List<File>? = null,
+            mimeTypes: List<String>? = null,
             savedUri: String? = null,
             copyError: String? = null,
             notified: Boolean = false,
@@ -172,6 +179,8 @@ class DownloadService : Service() {
                     "title" to task.title,
                     "filePath" to filePath,
                     "mimeType" to mimeType,
+                    "filePaths" to files?.map { it.absolutePath },
+                    "mimeTypes" to mimeTypes,
                     "savedUri" to savedUri,
                     "copyError" to copyError,
                     "notified" to notified,
@@ -291,9 +300,16 @@ class DownloadService : Service() {
             dir.mkdirs()
             meta.mkdirs()
 
+            // Instagram posts with pictures: our own extractor (yt-dlp saves no pictures).
+            // A post with videos only, or one it couldn't read, goes on to yt-dlp below.
+            val postFiles = if (task.clip == null && LinkKind.of(task.url) == LinkKind.INSTAGRAM_POST) {
+                downloadInstagramPost(task, dir)
+            } else null
+            if (postFiles != null) task.path = "instagram"
+
             // TikTok: our Worker + a direct download, much faster than starting yt-dlp.
             // Any failure there falls back to yt-dlp below.
-            val viaWorker = if (WorkerClient.enabled && TikTok.isTikTok(task.url) &&
+            val viaWorker = if (postFiles == null && WorkerClient.enabled && TikTok.isTikTok(task.url) &&
                 TikTok.handles(task.format)
             ) downloadViaWorker(task, dir) else null
             if (viaWorker != null) task.path = "worker"
@@ -301,41 +317,59 @@ class DownloadService : Service() {
             // A section from yt-dlp: only that part is downloaded when possible; its
             // range then starts near 0 in the file. TikTok files are small and complete.
             var cut = task.clip
-            val section = if (viaWorker == null) {
+            val section = if (viaWorker == null && postFiles == null) {
                 task.clip?.let { downloadSection(task, dir, titleFile, pathFile, it) }
             } else null
             if (section != null) cut = section.second
-            var file = viaWorker ?: section?.first ?: downloadWithYtdlp(task, dir, titleFile, pathFile)
-            // Own HLS sections come out cut already (cut == null).
-            if (section == null || cut != null) task.clip?.let { clip ->
-                val t = Timing.now()
-                val (cutFile, how) = cutSection(task, file, cut ?: clip, clip)
-                file = cutFile
-                Timing.log("cut", t, "path=${how.label} sectionMs=${clip.endMs - clip.startMs} bytes=${file.length()}")
+            val files: List<File> = postFiles ?: kotlin.run {
+                var file: File = viaWorker ?: section?.first ?: ytdlpAfterInstagram(task) {
+                    downloadWithYtdlp(task, dir, titleFile, pathFile)
+                }
+                // Own HLS sections come out cut already (cut == null).
+                if (section == null || cut != null) task.clip?.let { clip ->
+                    val t = Timing.now()
+                    val (cutFile, how) = cutSection(task, file, cut ?: clip, clip)
+                    file = cutFile
+                    Timing.log("cut", t, "path=${how.label} sectionMs=${clip.endMs - clip.startMs} bytes=${file.length()}")
+                }
+                listOf(file)
             }
-            val mime = Formats.mimeFor(file)
+            val mimes = files.map(Formats::mimeFor)
+            val mime = Formats.commonMime(mimes)
 
             task.state = "processing"
             var savedUri: String? = null
             var copyError: String? = null
             if (task.keepCopy) {
                 emit(task, force = true)
-                try {
-                    savedUri = copyToGallery(file, mime)
-                    if (savedUri == null) copyError = "permission_denied"
-                } catch (e: Exception) {
-                    Log.e(TAG, "gallery copy failed", e)
-                    copyError = "failed"
+                for ((file, type) in files.zip(mimes)) {
+                    try {
+                        val uri = copyToGallery(file, type)
+                        if (uri == null) copyError = copyError ?: "permission_denied"
+                        savedUri = savedUri ?: uri
+                    } catch (e: Exception) {
+                        Log.e(TAG, "gallery copy failed", e)
+                        copyError = "failed"
+                    }
                 }
+                // savedUri is set exactly when every copy worked.
+                if (copyError != null) savedUri = null
             }
 
             keepDir = true
             // History first: a UI that reloads it on "done" must already find the entry.
             runCatching {
                 HistoryStore.add(
-                    this, task.title ?: Urls.host(task.url), task.url, file.absolutePath, mime,
-                    if (task.clip != null) Clips.outputFormat(task.format) else task.format,
+                    this, task.title ?: Urls.host(task.url), task.url, files[0].absolutePath, mime,
+                    when {
+                        postFiles != null -> task.imageFormat
+                        task.clip != null -> Clips.outputFormat(task.format)
+                        else -> task.format
+                    },
                     task.clip,
+                    files = if (postFiles != null) files.map { it.absolutePath }.zip(mimes) else null,
+                    thumbnail = if (postFiles != null) files.zip(mimes)
+                        .firstOrNull { it.second.startsWith("image/") }?.first?.absolutePath else null,
                 )
             }.onFailure { Log.e(TAG, "history write failed", it) }
 
@@ -344,10 +378,11 @@ class DownloadService : Service() {
             task.eta = 0
             finishTask(task)
             val presented = task.owner.get()?.canPresent(task.id) == true
-            emit(task, force = true, filePath = file.absolutePath, mimeType = mime,
+            emit(task, force = true, filePath = files[0].absolutePath, mimeType = mimes[0],
+                files = files, mimeTypes = mimes,
                 savedUri = savedUri, copyError = copyError, notified = !presented)
             if (!presented) {
-                notifyDone(task, file, mime, copyError != null)
+                notifyDone(task, files, mimes, copyError != null)
                 tellOwner(task)
             }
         } catch (e: YoutubeDL.CanceledException) {
@@ -374,7 +409,8 @@ class DownloadService : Service() {
                 task.state = "error"
                 finishTask(task)
                 val presented = task.owner.get()?.canPresent(task.id) == true
-                emit(task, force = true, notified = !presented, errorCode = errorCode(raw),
+                val code = if (e is Instagram.InstagramException) e.code else errorCode(raw)
+                emit(task, force = true, notified = !presented, errorCode = code,
                     errorMessage = Errors.details(raw))
                 if (!presented) {
                     notifyFailed(task)
@@ -724,6 +760,88 @@ class DownloadService : Service() {
         }
     }
 
+    /**
+     * The Instagram post path: [InstagramClient] reads the post; if it has pictures,
+     * every item is downloaded into [dir] (pictures in the task's image format, videos as
+     * the MP4 Instagram serves) and the files are returned in the post's order. Null
+     * when the post has only videos (yt-dlp downloads those with all its format options)
+     * or could not be read (the reason is kept in [Task.instagramError] and yt-dlp tries;
+     * see [ytdlpAfterInstagram]). Throws when downloading the items fails (yt-dlp can't
+     * save pictures) or on cancel.
+     */
+    private fun downloadInstagramPost(task: Task, dir: File): List<File>? {
+        val track: (okhttp3.Call?) -> Unit = { c ->
+            if (c != null) {
+                task.calls.add(c)
+                if (task.cancelled) c.cancel()
+            } else {
+                task.calls.clear()
+            }
+        }
+        val post = try {
+            InstagramClient.post(task.url, track)
+        } catch (e: Throwable) {
+            if (task.cancelled || e is InterruptedException) throw YoutubeDL.CanceledException()
+            Log.w(TAG, "Instagram post extractor failed, trying yt-dlp: ${e.javaClass.simpleName}")
+            task.instagramError = e as? Instagram.InstagramException
+                ?: Instagram.InstagramException(if (isOnline()) "unknown" else "network", e.message ?: "")
+            return null
+        } finally {
+            task.calls.clear()
+        }
+        if (!post.hasImages) return null
+        task.title = post.title
+        val t = Timing.now()
+        task.state = "running"
+        task.progress = 0.0
+        task.eta = -1
+        emit(task, force = true)
+        updateNotification(force = true)
+        val n = post.items.size
+        val files = mutableListOf<File>()
+        try {
+            for ((i, item) in post.items.withIndex()) {
+                if (task.cancelled) throw YoutubeDL.CanceledException()
+                val video = item.type == Instagram.Type.VIDEO
+                val ext = if (video) "mp4" else ImageFiles.extension(task.imageFormat)
+                val dest = File(dir, Instagram.fileName(post, i, n, ext))
+                val raw = if (video) dest else File(dir, "item_${i + 1}.download")
+                InstagramClient.download(item.url, raw, task.calls, { task.cancelled }) { done, total ->
+                    synchronized(task) {
+                        val part = if (total > 0) done.toDouble() / total else 0.0
+                        task.progress = (i + part.coerceIn(0.0, 1.0)) * 100.0 / n
+                        emit(task)
+                        updateNotification()
+                    }
+                }
+                if (!video) ImageConverter.save(raw, dest, task.imageFormat)
+                files += dest
+            }
+        } catch (e: Throwable) {
+            if (task.cancelled || e is InterruptedException) throw YoutubeDL.CanceledException()
+            throw e
+        }
+        Timing.log("instagram-download", t, "items=$n images=${post.imageCount} format=${task.imageFormat}")
+        return files
+    }
+
+    /**
+     * yt-dlp after the Instagram extractor gave up: if yt-dlp fails as well in a way
+     * that says nothing better (no video in the post, unknown, login), the extractor's
+     * reason is reported (e.g. Instagram wants a login, the post is gone).
+     */
+    private fun ytdlpAfterInstagram(task: Task, download: () -> File): File {
+        val reason = task.instagramError ?: return download()
+        try {
+            return download()
+        } catch (e: Throwable) {
+            if (task.cancelled || e is YoutubeDL.CanceledException || e is InterruptedException) throw e
+            val code = Errors.code(e.message ?: "")
+            if (code in setOf("unsupported", "unknown", "login_required") && reason.code != "unknown") throw reason
+            throw e
+        }
+    }
+
     private fun setClipping(task: Task) {
         synchronized(task) {
             task.state = "clipping"
@@ -908,17 +1026,26 @@ class DownloadService : Service() {
     // ---- gallery copy ---------------------------------------------------------------------
 
     /**
-     * Copies into Movies/Grabbit (video) or Music/Grabbit (audio) and returns the uri.
+     * Copies into Movies/Grabbit (video), Music/Grabbit (audio) or Pictures/Grabbit
+     * (pictures) and returns the uri.
      * API 29+: MediaStore, no permission. API 24–28: direct file copy, which needs
      * WRITE_EXTERNAL_STORAGE (requested by the activity); returns null when it was declined.
      */
     private fun copyToGallery(file: File, mime: String): String? {
         val audio = mime.startsWith("audio/")
-        val folder = (if (audio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES)
+        val image = mime.startsWith("image/")
+        val folder = when {
+            audio -> Environment.DIRECTORY_MUSIC
+            image -> Environment.DIRECTORY_PICTURES
+            else -> Environment.DIRECTORY_MOVIES
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val collection =
-                if (audio) MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                else MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
+            val collection = when {
+                audio -> MediaStore.Audio.Media.getContentUri(volume)
+                image -> MediaStore.Images.Media.getContentUri(volume)
+                else -> MediaStore.Video.Media.getContentUri(volume)
+            }
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
@@ -950,8 +1077,11 @@ class DownloadService : Service() {
         @Suppress("DEPRECATION")
         val targetDir = File(Environment.getExternalStoragePublicDirectory(folder), "Grabbit")
         targetDir.mkdirs()
-        val target = File(targetDir, file.name)
-        file.copyTo(target, overwrite = true)
+        // Don't overwrite another download's copy (post pictures often share a name pattern).
+        var target = File(targetDir, file.name)
+        var i = 2
+        while (target.exists()) target = File(targetDir, "${file.nameWithoutExtension}-${i++}.${file.extension}")
+        file.copyTo(target)
         MediaScannerConnection.scanFile(this, arrayOf(target.absolutePath), arrayOf(mime), null)
         return Uri.fromFile(target).toString()
     }
@@ -1025,22 +1155,23 @@ class DownloadService : Service() {
      * receiver in between, which Android 12+ blocks), with a read grant on the
      * FileProvider uri.
      */
-    private fun notifyDone(task: Task, file: File, mime: String, copyFailed: Boolean) {
+    private fun notifyDone(task: Task, files: List<File>, mimes: List<String>, copyFailed: Boolean) {
         runCatching {
             val code = task.id.hashCode()
-            val view = FileShare.view(this, file, mime)
+            val chooser = FileShare.chooser(this, files, mimes)
+            // Several files (an Instagram post): tapping shares them all, like History.
+            val view = if (files.size == 1) FileShare.view(this, files[0], mimes[0]) else chooser
             val open =
-                if (view.resolveActivity(packageManager) != null) {
+                if (files.size > 1 || view.resolveActivity(packageManager) != null) {
                     PendingIntent.getActivity(this, code, view, pendingFlags())
                 } else {
                     openAppIntent()
                 }
-            val share = PendingIntent.getActivity(
-                this, code, FileShare.chooser(this, file, mime), pendingFlags(),
-            )
+            val share = PendingIntent.getActivity(this, code, chooser, pendingFlags())
+            val finished = if (files.size > 1) "Download finished · ${files.size} items" else "Download finished"
             val text =
-                if (copyFailed) "Download finished. Couldn't save a copy to your gallery."
-                else "Download finished"
+                if (copyFailed) "$finished. Couldn't save a copy to your gallery."
+                else finished
             val notification = NotificationCompat.Builder(this, RESULT_CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setContentTitle(task.title ?: "Grabbit")

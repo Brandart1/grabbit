@@ -24,6 +24,22 @@ object FileShare {
         )
     }
 
+    /** The system share sheet for several files (ACTION_SEND_MULTIPLE; one file: [chooser]). */
+    fun chooser(context: Context, files: List<File>, mimes: List<String>): Intent {
+        if (files.size == 1) return chooser(context, files[0], mimes[0])
+        val uris = ArrayList(files.map { uri(context, it) })
+        val send = Intent(Intent.ACTION_SEND_MULTIPLE)
+            .setType(Formats.commonMime(mimes))
+            .putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+        send.clipData = ClipData.newRawUri(files[0].name, uris[0]).apply {
+            for (u in uris.drop(1)) addItem(ClipData.Item(u))
+        }
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        return Intent.createChooser(send, null).addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK
+        )
+    }
+
     /** Opens [file] in a player. */
     fun view(context: Context, file: File, mime: String): Intent {
         val uri = uri(context, file)
