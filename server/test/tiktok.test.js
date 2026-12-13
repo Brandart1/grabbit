@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   ApiError, cookieHeader, downloadHeaders, isShortLink, isTikTokHost, itemFromPage,
-  normalizeCodec, parseInputUrl, postFromPath, resultFromItem,
+  musicExt, normalizeCodec, parseInputUrl, postFromPath, resultFromItem,
 } from "../src/tiktok.js";
 
 const fixture = readFileSync(new URL("./fixtures/video.html", import.meta.url), "utf8");
@@ -45,6 +45,7 @@ test("postFromPath", () => {
   assert.deepEqual(postFromPath("/@some.user/video/7000000000000000001"), { kind: "video", id: "7000000000000000001" });
   assert.deepEqual(postFromPath("/@some.user/video/7000000000000000001/"), { kind: "video", id: "7000000000000000001" });
   assert.deepEqual(postFromPath("/@some.user/photo/7000000000000000002"), { kind: "photo", id: "7000000000000000002" });
+  assert.deepEqual(postFromPath("/@/photo/7000000000000000002"), { kind: "photo", id: "7000000000000000002" });
   assert.deepEqual(postFromPath("/v/7000000000000000001.html"), { kind: "video", id: "7000000000000000001" });
   assert.deepEqual(postFromPath("/embed/v2/7000000000000000001"), { kind: "video", id: "7000000000000000001" });
   assert.equal(postFromPath("/@some.user"), null);
@@ -222,4 +223,11 @@ test("photo post: the largest alternative wins; no sound → music null", () => 
 
 test("videos carry kind video", () => {
   assert.equal(resultFromItem(itemFromPage(fixture), {}).kind, "video");
+});
+
+test("musicExt from the URL's mime_type", () => {
+  assert.equal(musicExt("https://v45.tiktokcdn-eu.com/a/?mime_type=audio_mpeg"), "mp3");
+  assert.equal(musicExt("https://v45.tiktokcdn-eu.com/a/?mime_type=video_mp4"), "m4a");
+  assert.equal(musicExt("https://v45.tiktokcdn-eu.com/a/"), "mp3");
+  assert.equal(musicExt("not a url"), "mp3");
 });

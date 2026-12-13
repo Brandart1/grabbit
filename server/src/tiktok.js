@@ -61,7 +61,8 @@ export function isShortLink(u) {
  * Accepts /@user/video/<id>, /@user/photo/<id>, /v/<id>.html, /embed/v2/<id>, /video/<id>.
  */
 export function postFromPath(pathname) {
-  let m = pathname.match(/^\/@[^/]+\/(video|photo)\/(\d{6,25})\/?$/);
+  // Short links of photo posts can lead to /@/photo/<id> (no user name).
+  let m = pathname.match(/^\/@[^/]*\/(video|photo)\/(\d{6,25})\/?$/);
   if (m) return { kind: m[1], id: m[2] };
   m = pathname.match(/^\/(?:v|embed(?:\/v2)?|video)\/(\d{6,25})(?:\.html)?\/?$/);
   if (m) return { kind: "video", id: m[1] };
@@ -250,6 +251,15 @@ export function resultFromItem(item, headers, { images = false } = {}) {
   };
 }
 
+/** The sound's file type from its URL's `mime_type` (MP3 mostly, sometimes an M4A served as video_mp4). */
+export function musicExt(url) {
+  let mime = "";
+  try {
+    mime = new URL(url).searchParams.get("mime_type") || "";
+  } catch {}
+  return /mp4|m4a|aac/i.test(mime) ? "m4a" : "mp3";
+}
+
 /** Pixels of an image entry (0 when unknown). */
 const pixelsOf = (i) => (toInt(i.imageWidth) || 0) * (toInt(i.imageHeight) || 0);
 
@@ -308,7 +318,7 @@ export function imagesFromItem(item, headers) {
     audio: [],
     images: pictures,
     music: playUrl
-      ? { url: playUrl, headers, duration: toInt(m.duration), title: String(m.title || "").trim() || null, ext: "mp3" }
+      ? { url: playUrl, headers, duration: toInt(m.duration), title: String(m.title || "").trim() || null, ext: musicExt(playUrl) }
       : null,
   };
 }

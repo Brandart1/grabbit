@@ -15,7 +15,7 @@ Live: `https://grabbit-api.brandart1.workers.dev`
 Optional query parameter `images=1`: the app can save photo posts (app 2.0.0-alpha.7 and later
 send it). Without it photo posts stay `unsupported` (422), which is what older apps expect.
 
-Accepted links: `www.tiktok.com/@user/video/<id>`, `m.tiktok.com/v/<id>.html`,
+Accepted links: `www.tiktok.com/@user/video/<id>`, `/@user/photo/<id>` (also `/@/photo/<id>`), `m.tiktok.com/v/<id>.html`,
 `/embed/v2/<id>`, and short links `vm.tiktok.com/…`, `vt.tiktok.com/…`,
 `www.tiktok.com/t/…` (followed hop by hop; every hop must stay on `*.tiktok.com`).
 
@@ -58,12 +58,13 @@ Photo posts (slideshows), only with `images=1`:
     { "url": "https://p16-common-sign.tiktokcdn-eu.com/…~tplv-photomode-image.jpeg?…", "fallbackUrls": ["…"],
       "headers": { … }, "width": 1440, "height": 2470 }
   ],
-  "music": { "url": "https://v45.tiktokcdn-eu.com/…", "headers": { … }, "duration": 16, "title": "original sound - …", "ext": "mp3" }
+  "music": { "url": "https://v45.tiktokcdn-eu.com/…", "headers": { … }, "duration": 16, "title": "original sound - …", "ext": "mp3" | "m4a" }
 }
 ```
 - `images`: `itemStruct.imagePost.images` in order (duplicates and non-https URLs dropped); per picture the
   largest URL set (TikTok currently sends one per picture, `imageURL.urlList` = mirrors of the same JPEG).
-- `music`: the background sound (`itemStruct.music.playUrl`, MP3), or null; `duration` is the sound's length.
+- `music`: the background sound (`itemStruct.music.playUrl`), or null; `duration` is the sound's length; `ext`
+  from the URL's `mime_type` (`audio_mpeg` → mp3; `video_mp4` → m4a, seen live: an AAC M4A).
 - `formats`/`videoOnly`/`audio` are empty arrays, so a client that only reads videos finds nothing and falls back.
 - Checked live 2026-12-13: pictures and sound download with and without the headers.
 
