@@ -26,6 +26,8 @@ class ShareActivity : GrabbitActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         var keepCopy = false
+        // Downloads that were waiting when the process was killed go first, in their order.
+        DownloadService.restorePersisted(this)
         if (savedInstanceState == null) {
             // Before super.onCreate, which sets up the Flutter engine.
             keepCopy = startShare(intent)

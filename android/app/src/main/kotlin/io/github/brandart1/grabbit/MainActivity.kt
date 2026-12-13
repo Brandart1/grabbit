@@ -10,9 +10,29 @@ class MainActivity : GrabbitActivity() {
     /** "Share smaller" from a finished-download notification, until Dart takes it. */
     private var smallCopyRequest: Map<String, Any?>? = null
 
+    /**
+     * What the Grab page and the smaller-copy dialog show: the newest download and copy
+     * started here. An earlier grab that is still queued or running when a newer one
+     * starts can't be presented any more; its result goes to a notification.
+     */
+    @Volatile private var shownDownload: String? = null
+    @Volatile private var shownSmallCopy: String? = null
+
+    override fun presents(taskId: String) = taskId == shownDownload || taskId == shownSmallCopy
+
+    override fun onDownloadStarted(taskId: String) {
+        shownDownload = taskId
+    }
+
+    override fun onSmallCopyStarted(taskId: String) {
+        shownSmallCopy = taskId
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         if (savedInstanceState == null) smallCopyRequest = requestOf(intent)
         super.onCreate(savedInstanceState)
+        // Downloads that were waiting when the process was killed go on now.
+        DownloadService.restorePersisted(this)
     }
 
     override fun onNewIntent(intent: Intent) {

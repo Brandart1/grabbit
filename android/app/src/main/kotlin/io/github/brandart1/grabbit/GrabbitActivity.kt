@@ -43,6 +43,9 @@ abstract class GrabbitActivity : FlutterActivity() {
     /** Main thread. Dart started [taskId] from this activity. */
     protected open fun onDownloadStarted(taskId: String) {}
 
+    /** Main thread. Dart started the smaller copy [taskId] from this activity. */
+    protected open fun onSmallCopyStarted(taskId: String) {}
+
     /**
      * True if the result of [taskId] can be handed to this activity's UI now: it is on
      * screen (so it may open the share sheet) and still showing that download.
@@ -179,7 +182,7 @@ abstract class GrabbitActivity : FlutterActivity() {
         }
         val target = call.argument<Number>("targetBytes")?.toLong()?.takeIf { it > 0 } ?: SmallCopy.DEFAULT_TARGET_BYTES
         val taskId = DownloadService.startSmallCopy(this, file, call.argument<String>("title"), target, owner = this)
-        onDownloadStarted(taskId)
+        onSmallCopyStarted(taskId)
         result.success(taskId)
     }
 

@@ -103,11 +103,17 @@ class DownloadService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val ACTION_RUN = "io.github.brandart1.grabbit.RUN"
         private const val ACTION_CANCEL = "io.github.brandart1.grabbit.CANCEL"
+        private const val ACTION_CANCEL_ALL = "io.github.brandart1.grabbit.CANCEL_ALL"
         private const val EXTRA_TASK_ID = "taskId"
 
         private val tasks = ConcurrentHashMap<String, Task>()
         private val order = java.util.Collections.synchronizedList(mutableListOf<String>())
-        private val workers = Executors.newFixedThreadPool(2)
+        // At most MAX_PARALLEL run; the rest wait in the pool's queue in state "queued".
+        private val workers = Executors.newFixedThreadPool(DownloadQueue.MAX_PARALLEL)
+
+        /** For persisting the queue from static code (set on the first start). */
+        @Volatile private var appContext: Context? = null
+        private val restored = java.util.concurrent.atomic.AtomicBoolean(false)
         private val main = Handler(Looper.getMainLooper())
 
         fun isActive(taskId: String) = tasks.containsKey(taskId)
@@ -150,8 +156,10 @@ class DownloadService : Service() {
         }
 
         private fun register(context: Context, task: Task): String {
+            appContext = context.applicationContext
             tasks[task.id] = task
             order.add(task.id)
+            persist()
             emit(task, force = true)
             val intent = Intent(context, DownloadService::class.java)
                 .setAction(ACTION_RUN)
@@ -167,17 +175,62 @@ class DownloadService : Service() {
             return task.id
         }
 
+        /**
+         * Main thread. Once per process: downloads that were waiting or running when the
+         * process was killed (persisted in [QueueStore]) are queued again, in their order,
+         * from the start (their partial files are gone with the task folder). Called when
+         * an activity starts, which may start the service. They have no owner, so their
+         * results go to History and a notification.
+         */
+        fun restorePersisted(context: Context) {
+            if (!restored.compareAndSet(false, true)) return
+            appContext = context.applicationContext
+            val entries = runCatching { QueueStore.load(context) }.getOrDefault(emptyList())
+            for (e in entries) {
+                if (tasks.containsKey(e.id)) continue
+                Log.i(TAG, "restoring a queued download")
+                File(Storage.downloadsDir(context), e.id).deleteRecursively()
+                register(context, Task(e.id, e.url, e.format, e.quality, e.keepCopy, null, e.clip, e.imageFormat))
+            }
+            if (entries.isEmpty()) persist()
+        }
+
+        /** Writes the waiting and running downloads (not smaller copies) to [QueueStore]. */
+        private fun persist() {
+            val context = appContext ?: return
+            val entries = synchronized(order) { order.toList() }.mapNotNull { tasks[it] }
+                .filter { it.export == null }
+                .map { DownloadQueue.Entry(it.id, it.url, it.format, it.quality, it.keepCopy, it.imageFormat, it.clip) }
+            runCatching { QueueStore.save(context, entries) }.onFailure { Log.w(TAG, "could not save the queue", it) }
+        }
+
+        /** Every task, e.g. from the grouped notification's "Cancel all". */
+        fun cancelAll() = tasks.keys.toList().forEach(::cancel)
+
         fun cancel(taskId: String) {
             val task = tasks[taskId] ?: return
-            task.cancelled = true
+            // Still waiting for a slot: it ends right here; its run() then does nothing.
+            val wasQueued = synchronized(task) {
+                task.cancelled = true
+                if (task.state == "queued") {
+                    task.state = "cancelled"
+                    true
+                } else false
+            }
+            if (wasQueued) {
+                finishTask(task)
+                emit(task, force = true, errorCode = "cancelled")
+                return
+            }
             task.calls.forEach { it.cancel() }
             // Kills the yt-dlp process if it is running; execute() then throws CanceledException.
             Ytdl.io.execute { runCatching { YoutubeDL.getInstance().destroyProcessById(taskId) } }
         }
 
         private fun finishTask(task: Task) {
-            tasks.remove(task.id)
+            val removed = tasks.remove(task.id) != null
             order.remove(task.id)
+            if (removed) persist()
         }
 
         private fun emit(
@@ -200,6 +253,8 @@ class DownloadService : Service() {
             ProgressBus.emit(
                 mapOf(
                     "taskId" to task.id,
+                    "job" to if (task.export != null) "smallCopy" else "download",
+                    "url" to task.url.ifEmpty { null },
                     "state" to state,
                     "progress" to task.progress,
                     "etaSeconds" to task.eta,
@@ -248,6 +303,10 @@ class DownloadService : Service() {
         when (intent?.action) {
             ACTION_CANCEL -> {
                 intent.getStringExtra(EXTRA_TASK_ID)?.let(::cancel)
+                stopIfIdle()
+            }
+            ACTION_CANCEL_ALL -> {
+                cancelAll()
                 stopIfIdle()
             }
             ACTION_RUN -> {
@@ -310,6 +369,18 @@ class DownloadService : Service() {
     // ---- download -------------------------------------------------------------------------
 
     private fun run(task: Task) {
+        // Cancelled while it waited for a slot: already reported.
+        val skip = synchronized(task) {
+            if (task.state == "cancelled") true else {
+                // Leaves "queued" now, so a cancel from here on stops the running job.
+                task.state = "fetching"
+                false
+            }
+        }
+        if (skip) {
+            main.post { onTaskEnded() }
+            return
+        }
         if (task.export != null) return runSmallCopy(task, task.export)
         val started = Timing.now()
         val dir = File(Storage.downloadsDir(this), task.id)
@@ -1278,9 +1349,28 @@ class DownloadService : Service() {
         pendingFlags(),
     )
 
+    private fun statusOf(task: Task): String = when (task.state) {
+        "queued" -> "Waiting…"
+        "fetching" -> "Getting video info…"
+        "processing" -> "Processing…"
+        "converting" -> if (task.progress > 0) "Making a smaller copy… ${task.progress.toInt()} %" else "Making a smaller copy…"
+        "clipping" -> if (task.progress > 0) "Cutting… ${task.progress.toInt()} %" else "Cutting…"
+        else -> {
+            val what = if (task.clip != null) "Downloading section" else "Downloading"
+            if (task.progress >= 0) "$what ${task.progress.toInt()} %" else "$what…"
+        }
+    }
+
+    /**
+     * The one foreground notification. One task: its title, status, progress and Cancel.
+     * Several (the queue): "2 downloading, 3 waiting", the first working task's status and
+     * progress, a line per task, and "Cancel all".
+     */
     private fun buildNotification(): Notification {
-        val ids = synchronized(order) { order.toList() }
-        val task = ids.firstNotNullOfOrNull { tasks[it] }
+        val all = synchronized(order) { order.toList() }.mapNotNull { tasks[it] }
+        val waiting = all.filter { it.state == "queued" }
+        val working = all - waiting.toSet()
+        val task = working.firstOrNull() ?: all.firstOrNull()
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setOngoing(true)
@@ -1293,31 +1383,37 @@ class DownloadService : Service() {
                 .setContentText(if (updating) "Updating the downloader…" else null)
                 .setProgress(0, 0, true).build()
         }
-        val status = when (task.state) {
-            "queued" -> "Waiting…"
-            "fetching" -> "Getting video info…"
-            "processing" -> "Processing…"
-            "converting" -> if (task.progress > 0) "Making a smaller copy… ${task.progress.toInt()} %" else "Making a smaller copy…"
-            "clipping" -> if (task.progress > 0) "Cutting… ${task.progress.toInt()} %" else "Cutting…"
-            else -> {
-                val what = if (task.clip != null) "Downloading section" else "Downloading"
-                if (task.progress >= 0) "$what ${task.progress.toInt()} %" else "$what…"
-            }
-        }
-        val others = ids.size - 1
+        val status = statusOf(task)
         val indeterminate = task.state !in setOf("running", "clipping", "converting") || task.progress < 0
-        val cancelIntent = PendingIntent.getService(
-            this, task.id.hashCode(),
-            Intent(this, DownloadService::class.java)
-                .setAction(ACTION_CANCEL)
-                .putExtra(EXTRA_TASK_ID, task.id),
+        builder.setProgress(100, task.progress.toInt().coerceIn(0, 100), indeterminate)
+        if (all.size == 1) {
+            val cancelIntent = PendingIntent.getService(
+                this, task.id.hashCode(),
+                Intent(this, DownloadService::class.java)
+                    .setAction(ACTION_CANCEL)
+                    .putExtra(EXTRA_TASK_ID, task.id),
+                pendingFlags(),
+            )
+            return builder
+                .setContentTitle(task.title ?: "Grabbit")
+                .setContentText(status)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelIntent)
+                .build()
+        }
+        val cancelAll = PendingIntent.getService(
+            this, ACTION_CANCEL_ALL.hashCode(),
+            Intent(this, DownloadService::class.java).setAction(ACTION_CANCEL_ALL),
             pendingFlags(),
         )
+        val label = { t: Task -> t.title ?: Urls.host(t.url).ifEmpty { "Download" } }
+        val inbox = NotificationCompat.InboxStyle()
+        all.take(6).forEach { inbox.addLine("${label(it)} · ${statusOf(it)}") }
+        if (all.size > 6) inbox.setSummaryText("+${all.size - 6} more")
         return builder
-            .setContentTitle(task.title ?: "Grabbit")
-            .setContentText(if (others > 0) "$status  (+$others more)" else status)
-            .setProgress(100, task.progress.toInt().coerceIn(0, 100), indeterminate)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelIntent)
+            .setContentTitle(DownloadQueue.summary(working.size, waiting.size))
+            .setContentText("${label(task)} · $status")
+            .setStyle(inbox)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel all", cancelAll)
             .build()
     }
 
