@@ -18,3 +18,10 @@ Future<void> tapGrab(WidgetTester tester) async {
   await tester.tap(button);
   await tester.pump();
 }
+
+/// Scrolls the Settings page until [finder] is built and visible.
+Future<void> showInSettings(WidgetTester tester, Finder finder) async {
+  final list = find.descendant(of: find.byType(SettingsPage), matching: find.byType(Scrollable)).first;
+  await tester.scrollUntilVisible(finder, 120, scrollable: list);
+  await tester.pump();
+}

@@ -15,6 +15,8 @@ class VideoInfo {
     this.previewIsHls = false,
     this.isLive = false,
     this.sizes = const {},
+    this.imageCount = 0,
+    this.videoCount = 0,
   });
 
   final String url;
@@ -36,15 +38,30 @@ class VideoInfo {
   /// without an estimate is missing. See `sizes` in docs/channel-contract.md.
   final Map<String, int> sizes;
 
+  /// An Instagram post read by our own extractor (`getPostInfo`): how many pictures
+  /// and videos it has. Both 0 for anything else.
+  final int imageCount;
+  final int videoCount;
+
+  /// A post with pictures: grabbed as pictures (+ MP4 for its videos).
+  bool get isImagePost => imageCount > 0;
+
+  /// "3 pictures, 1 video" for the Grab page.
+  String get itemsLabel {
+    String n(int c, String one) => '$c $one${c == 1 ? '' : 's'}';
+    return [if (imageCount > 0) n(imageCount, 'picture'), if (videoCount > 0) n(videoCount, 'video')].join(', ');
+  }
+
   /// Estimated bytes of the whole video at [q], or null when unknown.
   int? sizeAt(Quality q) => sizes[q.wire];
 
   /// A section can be cut only from a video with a known length.
-  bool get canSection => !isLive && durationMs != null && durationMs! >= minSectionVideoMs;
+  bool get canSection => !isImagePost && !isLive && durationMs != null && durationMs! >= minSectionVideoMs;
 
   /// Why a section is not possible, for the Grab page; null if it is.
   String? get noSectionReason {
     if (canSection) return null;
+    if (isImagePost) return 'Posts with pictures are saved whole.';
     if (isLive) return "Live videos can't be cut into a section.";
     if (durationMs == null) return "This video's length is unknown, so it can't be cut into a section.";
     return 'This video is too short to cut a section from.';
@@ -66,6 +83,8 @@ class VideoInfo {
           for (final e in ((m['sizes'] as Map?) ?? const {}).entries)
             if (e.key is String && e.value is num && (e.value as num) > 0) e.key as String: (e.value as num).toInt(),
         },
+        imageCount: (m['imageCount'] as num?)?.toInt() ?? 0,
+        videoCount: (m['videoCount'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -117,15 +136,23 @@ class WorkerVideoInfoSource extends ChannelVideoInfoSource {
   const WorkerVideoInfoSource() : super(method: 'getWorkerInfo');
 }
 
-/// TikTok links ask [worker] first (fast); if that fails for any reason, or for
-/// any other link, [fallback] (yt-dlp) answers.
+/// `getPostInfo`: Instagram post links through our own extractor (no yt-dlp).
+class PostVideoInfoSource extends ChannelVideoInfoSource {
+  const PostVideoInfoSource() : super(method: 'getPostInfo');
+}
+
+/// TikTok links ask [worker] first (fast), Instagram post links ask [posts]
+/// (pictures; a post with videos only is better described by yt-dlp); if that
+/// fails for any reason, or for any other link, [fallback] (yt-dlp) answers.
 class PreferWorkerInfoSource implements VideoInfoSource {
   const PreferWorkerInfoSource({
     this.worker = const WorkerVideoInfoSource(),
+    this.posts = const PostVideoInfoSource(),
     this.fallback = const ChannelVideoInfoSource(),
   });
 
   final VideoInfoSource worker;
+  final VideoInfoSource posts;
   final VideoInfoSource fallback;
 
   @override
@@ -133,6 +160,14 @@ class PreferWorkerInfoSource implements VideoInfoSource {
     if (isTikTokUrl(url)) {
       try {
         return await worker.getInfo(url);
+      } on VideoInfoException {
+        // Fall through to yt-dlp.
+      }
+    }
+    if (linkKindOf(url) == LinkKind.instagramPost) {
+      try {
+        final info = await posts.getInfo(url);
+        if (info.isImagePost) return info;
       } on VideoInfoException {
         // Fall through to yt-dlp.
       }

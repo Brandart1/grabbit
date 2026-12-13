@@ -96,7 +96,8 @@ class _ShareDialogState extends State<ShareDialog> {
         settings = const AppSettings();
       }
       if (generation != _generation) return;
-      result = await flow.start(url, settings);
+      // The default for this link's kind (YouTube, TikTok, Instagram, other).
+      result = await flow.start(url, settings.forLink(url));
     }
     if (generation != _generation) return;
     if (result != null) {
@@ -108,7 +109,14 @@ class _ShareDialogState extends State<ShareDialog> {
           unawaited(widget.downloader.showToast(copyFailedText).catchError((Object _) {}));
         }
         try {
-          await widget.downloader.shareFile(result.path, result.mimeType);
+          if (result.isMulti) {
+            await widget.downloader.shareFiles(
+              [for (final f in result.files) f.path],
+              [for (final f in result.files) f.mimeType],
+            );
+          } else {
+            await widget.downloader.shareFile(result.path, result.mimeType);
+          }
         } catch (_) {}
       }
       await widget.downloader.finish();
@@ -210,7 +218,7 @@ class _ShareDialogState extends State<ShareDialog> {
       return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
         header,
         const SizedBox(height: 16),
-        Text(friendlyError(flow.errorCode)),
+        Text(friendlyError(flow.errorCode, url: _url)),
         if ((flow.errorMessage ?? '').isNotEmpty) ...[
           const SizedBox(height: 8),
           InkWell(

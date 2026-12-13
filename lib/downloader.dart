@@ -33,6 +33,8 @@ class DownloadEvent {
     this.title,
     this.filePath,
     this.mimeType,
+    this.filePaths,
+    this.mimeTypes,
     this.savedUri,
     this.copyError,
     this.notified = false,
@@ -47,6 +49,11 @@ class DownloadEvent {
   final String? title;
   final String? filePath;
   final String? mimeType;
+
+  /// On done: every file of the result in order ([filePath] is the first); several
+  /// for an Instagram post. Null from older events (then just [filePath]).
+  final List<String>? filePaths;
+  final List<String>? mimeTypes;
   final String? savedUri;
 
   /// On done: why the "keep a copy" copy is missing, null if it isn't.
@@ -66,6 +73,8 @@ class DownloadEvent {
         title: m['title'] as String?,
         filePath: m['filePath'] as String?,
         mimeType: m['mimeType'] as String?,
+        filePaths: _strings(m['filePaths']),
+        mimeTypes: _strings(m['mimeTypes']),
         savedUri: m['savedUri'] as String?,
         copyError: m['copyError'] as String?,
         notified: (m['notified'] as bool?) ?? false,
@@ -73,6 +82,8 @@ class DownloadEvent {
         errorMessage: m['errorMessage'] as String?,
       );
 }
+
+List<String>? _strings(Object? v) => v is List ? [for (final e in v) if (e is String) e] : null;
 
 /// What the share pop-up was opened with (`getShareTask`).
 class ShareTask {
@@ -116,15 +127,20 @@ abstract class Downloader {
   set onShareChanged(void Function()? callback);
 
   /// [clip]: keep only this section (the Grab page); null = the full video.
+  /// [imageFormat]: how the pictures of an Instagram post are saved (jpg/png/webp).
   Future<String> startDownload({
     required String url,
     required String format,
     required String quality,
     required bool keepCopy,
     ClipRange? clip,
+    String imageFormat = 'jpg',
   });
   Future<void> cancelDownload(String taskId);
   Future<void> shareFile(String path, String mimeType);
+
+  /// Several files in one share sheet (ACTION_SEND_MULTIPLE).
+  Future<void> shareFiles(List<String> paths, List<String> mimeTypes);
   Future<void> openFile(String path, String mimeType);
   Future<bool> fileExists(String path);
 
@@ -186,12 +202,14 @@ class ChannelDownloader implements Downloader {
     required String quality,
     required bool keepCopy,
     ClipRange? clip,
+    String imageFormat = 'jpg',
   }) async {
     final id = await _method.invokeMethod<String>('startDownload', {
       'url': url,
       'format': format,
       'quality': quality,
       'keepCopy': keepCopy,
+      'imageFormat': imageFormat,
       if (clip != null) 'clipStartMs': clip.startMs,
       if (clip != null) 'clipEndMs': clip.endMs,
     });
@@ -205,6 +223,10 @@ class ChannelDownloader implements Downloader {
   @override
   Future<void> shareFile(String path, String mimeType) =>
       _method.invokeMethod('shareFile', {'path': path, 'mimeType': mimeType});
+
+  @override
+  Future<void> shareFiles(List<String> paths, List<String> mimeTypes) =>
+      _method.invokeMethod('shareFiles', {'paths': paths, 'mimeTypes': mimeTypes});
 
   @override
   Future<void> openFile(String path, String mimeType) =>

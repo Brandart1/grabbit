@@ -33,6 +33,7 @@ class FakeDownloader implements Downloader {
     required String quality,
     required bool keepCopy,
     ClipRange? clip,
+    String imageFormat = 'jpg',
   }) async {
     calls.add('start');
     lastStart = {
@@ -40,6 +41,7 @@ class FakeDownloader implements Downloader {
       'format': format,
       'quality': quality,
       'keepCopy': keepCopy,
+      if (imageFormat != 'jpg') 'imageFormat': imageFormat,
       if (clip != null) 'clipStartMs': clip.startMs,
       if (clip != null) 'clipEndMs': clip.endMs,
     };
@@ -50,6 +52,9 @@ class FakeDownloader implements Downloader {
   Future<void> cancelDownload(String taskId) async => calls.add('cancel:$taskId');
   @override
   Future<void> shareFile(String path, String mimeType) async => calls.add('share:$path:$mimeType');
+  @override
+  Future<void> shareFiles(List<String> paths, List<String> mimeTypes) async =>
+      calls.add('shareFiles:${paths.join(',')}:${mimeTypes.join(',')}');
   @override
   Future<void> openFile(String path, String mimeType) async => calls.add('open');
   @override

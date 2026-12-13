@@ -41,6 +41,7 @@ class DownloadFlow extends ChangeNotifier {
   final List<DownloadEvent> _early = [];
   Completer<HistoryEntry?>? _done;
   String _format = '';
+  String _imageFormat = ImageFormat.jpg.wire;
   ClipRange? _clip;
 
   bool get isRunning => phase == FlowPhase.running;
@@ -83,6 +84,7 @@ class DownloadFlow extends ChangeNotifier {
     _format = clip != null && settings.format == VideoFormat.webm
         ? VideoFormat.mp4.wire // sections are written as MP4
         : settings.wireFormat;
+    _imageFormat = settings.imageFormat.wire;
     _clip = clip;
     final done = _done!;
     try {
@@ -93,6 +95,7 @@ class DownloadFlow extends ChangeNotifier {
         quality: settings.wireQuality,
         keepCopy: settings.keepCopy,
         clip: clip,
+        imageFormat: settings.imageFormat.wire,
       );
       // Unless a newer prepare() took the flow over meanwhile.
       if (_done == done) {
@@ -119,6 +122,7 @@ class DownloadFlow extends ChangeNotifier {
     if (!isRunning || _taskId != null) prepare(url);
     this.url = url;
     _format = '';
+    _imageFormat = '';
     _clip = null;
     final done = _done!;
     _taskId = taskId;
@@ -171,14 +175,25 @@ class DownloadFlow extends ChangeNotifier {
           _fail('unknown', 'The download finished but no file was reported.');
           return;
         }
+        final paths = e.filePaths;
+        final mimes = e.mimeTypes;
+        final files = paths != null && paths.length > 1
+            ? [
+                for (var i = 0; i < paths.length; i++)
+                  HistoryFile(paths[i], mimes != null && i < mimes.length ? mimes[i] : 'application/octet-stream'),
+              ]
+            : null;
+        final pictures = (mimes ?? [e.mimeType ?? '']).any((m) => m.startsWith('image/'));
         result = HistoryEntry(
           title: title ?? hostOf(url ?? ''),
           url: url ?? '',
           path: path,
           mimeType: e.mimeType ?? 'video/mp4',
-          format: _format,
+          // A post's pictures: the image format (unknown for a pop-up that only attached).
+          format: pictures ? _imageFormat : _format,
           date: DateTime.now(),
           clip: _clip,
+          files: files,
         );
         copyFailed = e.copyError != null;
         notified = e.notified;

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'logo.dart';
 import 'package:flutter/material.dart';
@@ -127,9 +128,10 @@ class _GrabPageState extends State<GrabPage> {
   late final DownloadFlow _flow = DownloadFlow(widget.state.downloader);
   String? _hint;
   bool _expanded = false;
-  // Per-grab choice; null = the default from Settings.
+  // Per-grab choice; null = the default from Settings (for the link's kind).
   VideoFormat? _format;
   Quality? _quality;
+  ImageFormat? _imageFormat;
 
   // Video info of the link in the field (for the section picker).
   String? _infoUrl;
@@ -149,6 +151,13 @@ class _GrabPageState extends State<GrabPage> {
   }
 
   bool get _canSection => _info?.canSection == true && _info!.url == _infoUrl;
+
+  /// The link's kind; its defaults are preselected.
+  LinkKind get _kind => linkKindOf(_infoUrl ?? '');
+
+  /// An Instagram post with pictures (known once its info has loaded): the format
+  /// choice becomes JPG / PNG / WebP.
+  bool get _imagePost => _info?.isImagePost == true && _info!.url == _infoUrl;
 
   void _onLinkChanged() {
     final url = extractUrl(_controller.text);
@@ -189,10 +198,14 @@ class _GrabPageState extends State<GrabPage> {
     }
   }
 
-  AppSettings get _choice => widget.state.settings.copyWith(
-        format: _format ?? widget.state.settings.format,
-        quality: _quality ?? widget.state.settings.quality,
-      );
+  AppSettings get _choice {
+    final base = widget.state.settings.forKind(_kind.videoKind);
+    return base.copyWith(
+      format: _format ?? base.format,
+      quality: _quality ?? base.quality,
+      imageFormat: _imageFormat ?? base.imageFormat,
+    );
+  }
 
   @override
   void dispose() {
@@ -268,6 +281,30 @@ class _GrabPageState extends State<GrabPage> {
     final t = Theme.of(context);
     final c = _choice;
     final busy = _flow.isRunning;
+    if (_imagePost) {
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('Picture format', style: t.textTheme.labelLarge),
+        const SizedBox(height: 8),
+        SegmentedButton<ImageFormat>(
+          key: const Key('grab-image-format'),
+          showSelectedIcon: false,
+          segments: [
+            for (final f in ImageFormat.values)
+              ButtonSegment(value: f, icon: const Icon(Icons.image_outlined), label: Text(f.short)),
+          ],
+          selected: {c.imageFormat},
+          onSelectionChanged: busy ? null : (s) => setState(() => _imageFormat = s.first),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '${_info!.videoCount > 0 ? 'Videos in the post are saved as MP4. ' : ''}'
+          'Your default for Instagram posts is set in Settings.',
+          key: const Key('grab-image-hint'),
+          style: t.textTheme.bodySmall,
+        ),
+      ]);
+    }
+    final where = _infoUrl == null ? '' : ' for ${_kind.videoKind.label}';
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text('Format', style: t.textTheme.labelLarge),
       const SizedBox(height: 8),
@@ -300,7 +337,10 @@ class _GrabPageState extends State<GrabPage> {
       ],
       const SizedBox(height: 4),
       Text(
-        c.format.isAudio ? 'Your default is set in Settings.' : '$qualityHint Your default is set in Settings.',
+        c.format.isAudio
+            ? 'Your default$where is set in Settings.'
+            : '$qualityHint Your default$where is set in Settings.',
+        key: const Key('grab-format-hint'),
         style: t.textTheme.bodySmall,
       ),
     ]);
@@ -356,11 +396,13 @@ class _GrabPageState extends State<GrabPage> {
     }
     final info = _info!;
     final thumb = info.thumbnailUrl;
-    final length = info.isLive
-        ? 'Live'
-        : info.durationMs == null
-            ? 'Length unknown'
-            : formatClock(info.durationMs!);
+    final length = info.isImagePost
+        ? info.itemsLabel
+        : info.isLive
+            ? 'Live'
+            : info.durationMs == null
+                ? 'Length unknown'
+                : formatClock(info.durationMs!);
     return Row(key: const Key('grab-info'), children: [
       ClipRRect(
         borderRadius: BorderRadius.circular(6),
@@ -482,6 +524,7 @@ class _GrabPageState extends State<GrabPage> {
               ]),
               const SizedBox(height: 8),
               Text(r.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+              if (r.isMulti) Text('${r.files.length} items', style: t.textTheme.bodySmall),
               if (r.clip != null)
                 Text('Section ${r.clip!.label}', style: t.textTheme.bodySmall),
               if (_flow.copyFailed) ...[
@@ -495,15 +538,16 @@ class _GrabPageState extends State<GrabPage> {
               const SizedBox(height: 12),
               Wrap(spacing: 8, children: [
                 FilledButton.icon(
-                  onPressed: () => widget.state.downloader.shareFile(r.path, r.mimeType),
+                  onPressed: () => shareEntry(widget.state.downloader, r),
                   icon: const Icon(Icons.share),
                   label: const Text('Share'),
                 ),
-                OutlinedButton.icon(
-                  onPressed: () => widget.state.downloader.openFile(r.path, r.mimeType),
-                  icon: const Icon(Icons.play_arrow),
-                  label: const Text('Open'),
-                ),
+                if (!r.isMulti)
+                  OutlinedButton.icon(
+                    onPressed: () => widget.state.downloader.openFile(r.path, r.mimeType),
+                    icon: const Icon(Icons.play_arrow),
+                    label: const Text('Open'),
+                  ),
               ]),
             ]),
           ),
@@ -515,7 +559,7 @@ class _GrabPageState extends State<GrabPage> {
           child: Padding(
             padding: const EdgeInsets.all(16),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(friendlyError(_flow.errorCode)),
+              Text(friendlyError(_flow.errorCode, url: _flow.url)),
               if ((_flow.errorMessage ?? '').isNotEmpty) ...[
                 TextButton(
                   onPressed: () => setState(() => _expanded = !_expanded),
@@ -580,7 +624,8 @@ class _HistoryPageState extends State<HistoryPage> {
           itemBuilder: (context, i) {
             final e = list[i];
             final ok = _exists[e.path] ?? true;
-            final fmt = VideoFormat.parse(e.format).label;
+            final fmt = formatLabel(e.format);
+            final d = widget.state.downloader;
             return Dismissible(
               key: ValueKey('${e.path}|${e.date.toIso8601String()}'),
               direction: DismissDirection.endToStart,
@@ -593,18 +638,21 @@ class _HistoryPageState extends State<HistoryPage> {
               onDismissed: (_) => widget.state.remove(e),
               child: ListTile(
                 enabled: ok,
+                leading: e.thumbnail == null ? null : _Thumbnail(path: e.thumbnail!),
                 title: Text(e.title, maxLines: 2, overflow: TextOverflow.ellipsis),
                 subtitle: Text(
                   '${e.host} · ${MaterialLocalizations.of(context).formatMediumDate(e.date)} · $fmt'
+                  '${e.isMulti ? ' · ${e.files.length} items' : ''}'
                   '${e.clip == null ? '' : ' · Section ${e.clip!.label}'}'
                   '${ok ? '' : '\nFile no longer on this device'}',
                 ),
                 isThreeLine: !ok,
-                onTap: ok ? () => widget.state.downloader.openFile(e.path, e.mimeType) : null,
+                // A post with several files: opening it shares them all.
+                onTap: ok ? () => e.isMulti ? shareEntry(d, e) : d.openFile(e.path, e.mimeType) : null,
                 trailing: IconButton(
                   tooltip: 'Share',
                   icon: const Icon(Icons.share),
-                  onPressed: ok ? () => widget.state.downloader.shareFile(e.path, e.mimeType) : null,
+                  onPressed: ok ? () => shareEntry(d, e) : null,
                 ),
               ),
             );
@@ -613,6 +661,32 @@ class _HistoryPageState extends State<HistoryPage> {
       },
     );
   }
+}
+
+/// Shares all files of [e] (one share sheet, several for a post).
+Future<void> shareEntry(Downloader d, HistoryEntry e) => e.isMulti
+    ? d.shareFiles([for (final f in e.files) f.path], [for (final f in e.files) f.mimeType])
+    : d.shareFile(e.path, e.mimeType);
+
+/// A post's first picture in the History list.
+class _Thumbnail extends StatelessWidget {
+  const _Thumbnail({required this.path});
+  final String path;
+
+  @override
+  Widget build(BuildContext context) => ClipRRect(
+        borderRadius: BorderRadius.circular(4),
+        child: SizedBox(
+          width: 48,
+          height: 48,
+          child: Image.file(
+            File(path),
+            fit: BoxFit.cover,
+            cacheWidth: 144,
+            errorBuilder: (_, _, _) => const Icon(Icons.image_outlined),
+          ),
+        ),
+      );
 }
 
 // ---------------------------------------------------------------- Settings
@@ -666,6 +740,46 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  /// Format and quality for one kind of link.
+  Widget _kindDefault(BuildContext context, VideoKind kind) {
+    final st = widget.state;
+    final s = st.settings;
+    final d = s.defaultFor(kind);
+    return ListTile(
+      key: Key('default-${kind.key}'),
+      title: Text(kind.label),
+      subtitle: Row(children: [
+        Expanded(
+          child: DropdownButton<VideoFormat>(
+            key: Key('default-format-${kind.key}'),
+            isExpanded: true,
+            value: d.format,
+            items: [
+              for (final f in VideoFormat.values) DropdownMenuItem(value: f, child: Text(f.label)),
+            ],
+            onChanged: (f) => f == null ? null : st.updateSettings(s.withKind(kind, KindDefault(f, d.quality))),
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: DropdownButton<Quality>(
+            key: Key('default-quality-${kind.key}'),
+            isExpanded: true,
+            value: d.quality,
+            items: [
+              for (final q in Quality.values)
+                DropdownMenuItem(value: q, child: Text(q.label, overflow: TextOverflow.ellipsis)),
+            ],
+            // Audio has no quality choice.
+            onChanged: d.format.isAudio
+                ? null
+                : (q) => q == null ? null : st.updateSettings(s.withKind(kind, KindDefault(d.format, q))),
+          ),
+        ),
+      ]),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -676,36 +790,37 @@ class _SettingsPageState extends State<SettingsPage> {
         return ListView(
           padding: const EdgeInsets.symmetric(vertical: 8),
           children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: Text('Defaults', style: Theme.of(context).textTheme.titleSmall),
+            ),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 4, 16, 0),
+              child: Text('Used when you share a link to Grabbit, and preselected on the Grab page.'),
+            ),
+            for (final kind in VideoKind.values) _kindDefault(context, kind),
             ListTile(
-              title: const Text('Default format'),
-              subtitle: DropdownButton<VideoFormat>(
+              title: const Text('Instagram posts (pictures)'),
+              subtitle: DropdownButton<ImageFormat>(
+                key: const Key('default-image-format'),
                 isExpanded: true,
-                value: s.format,
+                value: s.imageFormat,
                 items: [
-                  for (final f in VideoFormat.values) DropdownMenuItem(value: f, child: Text(f.label)),
+                  for (final f in ImageFormat.values) DropdownMenuItem(value: f, child: Text(f.label)),
                 ],
-                onChanged: (f) => f == null ? null : st.updateSettings(s.copyWith(format: f)),
+                onChanged: (f) => f == null ? null : st.updateSettings(s.copyWith(imageFormat: f)),
               ),
             ),
-            ListTile(
-              title: const Text('Quality'),
-              subtitle: DropdownButton<Quality>(
-                isExpanded: true,
-                value: s.quality,
-                items: [
-                  for (final q in Quality.values) DropdownMenuItem(value: q, child: Text(q.label)),
-                ],
-                onChanged: s.format.isAudio ? null : (q) => q == null ? null : st.updateSettings(s.copyWith(quality: q)),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Text(
+                '$qualityHint Videos inside Instagram posts are saved as MP4.',
+                style: Theme.of(context).textTheme.bodySmall,
               ),
             ),
-            if (!s.format.isAudio)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Text(qualityHint, style: Theme.of(context).textTheme.bodySmall),
-              ),
             SwitchListTile(
               title: const Text('Also save a copy to gallery / Music'),
-              subtitle: const Text('Keeps the file in your phone\'s gallery or Music folder too.'),
+              subtitle: const Text('Keeps the file in your phone\'s gallery (pictures, videos) or Music folder too.'),
               value: s.keepCopy,
               onChanged: (v) => st.updateSettings(s.copyWith(keepCopy: v)),
             ),

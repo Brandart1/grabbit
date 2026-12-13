@@ -66,8 +66,14 @@ void main() {
     await pumpApp(tester, {});
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
-    expect(find.text('Best (most compatible)'), findsOneWidget);
-    expect(find.text('Max can be 4K, but may not play everywhere.'), findsOneWidget);
+    // One quality per kind of link (YouTube, TikTok, Instagram, other); some may be below the fold.
+    expect(
+      find.descendant(of: find.byType(SettingsPage), matching: find.text('Best (most compatible)'), skipOffstage: false),
+      findsNWidgets(4),
+    );
+    final hint = find.textContaining('Max can be 4K, but may not play everywhere. Videos inside');
+    await showInSettings(tester, hint);
+    expect(hint, findsOneWidget);
   });
 
   String historyJson(String path) => HistoryEntry.encodeList([
@@ -154,6 +160,7 @@ void main() {
     d.updateError = const YtDlpBusyException();
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
+    await showInSettings(tester, find.text('Update yt-dlp'));
     await tester.tap(find.text('Update yt-dlp'));
     await tester.pumpAndSettle();
     expect(find.textContaining('A download is running'), findsOneWidget);
