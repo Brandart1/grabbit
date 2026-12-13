@@ -66,6 +66,8 @@ class DownloadService : Service() {
         @Volatile var progress = -1.0
         @Volatile var eta = -1
         @Volatile var title: String? = null
+        /** The running HTTP call of the TikTok (Worker) path, so cancel can abort it. */
+        @Volatile var call: okhttp3.Call? = null
         var lastEmit = 0L
     }
 
@@ -117,6 +119,7 @@ class DownloadService : Service() {
         fun cancel(taskId: String) {
             val task = tasks[taskId] ?: return
             task.cancelled = true
+            task.call?.cancel()
             // Kills the yt-dlp process if it is running; execute() then throws CanceledException.
             Ytdl.io.execute { runCatching { YoutubeDL.getInstance().destroyProcessById(taskId) } }
         }
@@ -259,59 +262,22 @@ class DownloadService : Service() {
         var keepDir = false
         try {
             if (task.cancelled) throw YoutubeDL.CanceledException()
-            // "fetching" until yt-dlp prints its first [download] line.
+            // "fetching" until yt-dlp prints its first [download] line (or the TikTok
+            // download starts).
             task.state = "fetching"
             emit(task, force = true)
             updateNotification(force = true)
 
-            Ytdl.ensureInit(this)
-            if (task.cancelled) throw YoutubeDL.CanceledException()
             dir.mkdirs()
             meta.mkdirs()
 
-            var mkvFallback = false
-            var triedUpdate = false
-            while (true) {
-                try {
-                    download(task, dir, titleFile, pathFile, mkvFallback)
-                    break
-                } catch (e: Throwable) {
-                    if (task.cancelled || e is YoutubeDL.CanceledException ||
-                        e is InterruptedException
-                    ) throw e
-                    val raw = e.message ?: ""
-                    val retry = when {
-                        // "Max" asked for an MP4 that ffmpeg could not write: keep the
-                        // quality and settle for mkv (the streams are already on disk).
-                        !mkvFallback && Formats.canFallBackToMkv(task.format, task.quality) &&
-                            Errors.isPostprocessing(raw) -> {
-                            mkvFallback = true
-                            true
-                        }
-                        // Sites change; an outdated yt-dlp is the usual reason for these
-                        // two. Try again once if a newer version could be installed.
-                        !triedUpdate && errorCode(raw).let { it == "unknown" || it == "unsupported" } -> {
-                            triedUpdate = true
-                            Log.w(TAG, "download failed, checking for a newer yt-dlp", e)
-                            runCatching { YtdlpUpdate.run(this, YtdlpUpdate.Mode.AFTER_FAILURE) }
-                                .getOrNull() == YtdlpUpdate.Result.UPDATED
-                        }
-                        else -> false
-                    }
-                    if (!retry) throw e
-                    if (task.cancelled) throw YoutubeDL.CanceledException()
-                    task.state = "fetching"
-                    task.progress = -1.0
-                    task.eta = -1
-                    emit(task, force = true)
-                    updateNotification(force = true)
-                }
-            }
+            // TikTok: our Worker + a direct download, much faster than starting yt-dlp.
+            // Any failure there falls back to yt-dlp below.
+            val viaWorker = if (WorkerClient.enabled && TikTok.isTikTok(task.url) &&
+                TikTok.handles(task.format)
+            ) downloadViaWorker(task, dir) else null
             if (task.cancelled) throw YoutubeDL.CanceledException()
-            readTitle(task, titleFile)
-
-            var file = resolveOutput(dir, pathFile)
-                ?: throw IllegalStateException("yt-dlp finished without an output file")
+            var file = viaWorker ?: downloadWithYtdlp(task, dir, titleFile, pathFile)
             task.clip?.let { file = cutSection(task, file, it) }
             val mime = Formats.mimeFor(file)
 
@@ -388,6 +354,110 @@ class DownloadService : Service() {
             // On the main thread, like start(): no new task can slip in between the
             // emptiness check and stopSelf().
             main.post { onTaskEnded() }
+        }
+    }
+
+    /** The yt-dlp path (with the mkv and update retries). Returns the downloaded file. */
+    private fun downloadWithYtdlp(task: Task, dir: File, titleFile: File, pathFile: File): File {
+        Ytdl.ensureInit(this)
+        if (task.cancelled) throw YoutubeDL.CanceledException()
+        var mkvFallback = false
+        var triedUpdate = false
+        while (true) {
+            try {
+                download(task, dir, titleFile, pathFile, mkvFallback)
+                break
+            } catch (e: Throwable) {
+                if (task.cancelled || e is YoutubeDL.CanceledException ||
+                    e is InterruptedException
+                ) throw e
+                val raw = e.message ?: ""
+                val retry = when {
+                    // "Max" asked for an MP4 that ffmpeg could not write: keep the
+                    // quality and settle for mkv (the streams are already on disk).
+                    !mkvFallback && Formats.canFallBackToMkv(task.format, task.quality) &&
+                        Errors.isPostprocessing(raw) -> {
+                        mkvFallback = true
+                        true
+                    }
+                    // Sites change; an outdated yt-dlp is the usual reason for these
+                    // two. Try again once if a newer version could be installed.
+                    !triedUpdate && errorCode(raw).let { it == "unknown" || it == "unsupported" } -> {
+                        triedUpdate = true
+                        Log.w(TAG, "download failed, checking for a newer yt-dlp", e)
+                        runCatching { YtdlpUpdate.run(this, YtdlpUpdate.Mode.AFTER_FAILURE) }
+                            .getOrNull() == YtdlpUpdate.Result.UPDATED
+                    }
+                    else -> false
+                }
+                if (!retry) throw e
+                if (task.cancelled) throw YoutubeDL.CanceledException()
+                task.state = "fetching"
+                task.progress = -1.0
+                task.eta = -1
+                emit(task, force = true)
+                updateNotification(force = true)
+            }
+        }
+        if (task.cancelled) throw YoutubeDL.CanceledException()
+        readTitle(task, titleFile)
+        return resolveOutput(dir, pathFile)
+            ?: throw IllegalStateException("yt-dlp finished without an output file")
+    }
+
+    /**
+     * The TikTok path: the `grabbit-api` Worker resolves the link, the file comes
+     * straight from TikTok's CDN. Returns null on any failure (after cleaning up), so
+     * the caller uses yt-dlp instead; throws only when the task was cancelled.
+     */
+    private fun downloadViaWorker(task: Task, dir: File): File? {
+        try {
+            val track: (okhttp3.Call?) -> Unit = { c ->
+                task.call = c
+                if (task.cancelled) c?.cancel()
+            }
+            val video = WorkerClient.resolve(task.url, track)
+            if (task.cancelled) throw YoutubeDL.CanceledException()
+            val format = TikTok.pick(video.formats, task.format, task.quality) ?: return null
+            if (task.title == null) task.title = video.title
+            val mp4 = File(dir, TikTok.fileName(video.title, video.id, "mp4"))
+            task.state = "running"
+            task.progress = 0.0
+            task.eta = -1
+            emit(task, force = true)
+            updateNotification(force = true)
+            WorkerClient.download(format, mp4, track, { task.cancelled }) { pct, eta ->
+                task.progress = pct
+                task.eta = eta
+                emit(task)
+                updateNotification()
+            }
+            if (task.cancelled) throw YoutubeDL.CanceledException()
+            // M4A sections are cut from the MP4 by cutSection (audio only).
+            if (task.format != "m4a" || task.clip != null) return mp4
+            task.state = "processing"
+            task.progress = -1.0
+            task.eta = -1
+            emit(task, force = true)
+            updateNotification(force = true)
+            val m4a = File(dir, TikTok.fileName(video.title, video.id, "m4a"))
+            Clipper.extractAudio(this, mp4, m4a, { task.cancelled }) {}
+            mp4.delete()
+            return m4a
+        } catch (e: Throwable) {
+            if (task.cancelled || e is YoutubeDL.CanceledException || e is InterruptedException ||
+                e is Clipper.CancelledException
+            ) throw YoutubeDL.CanceledException()
+            Log.w(TAG, "TikTok via Worker failed, using yt-dlp: ${e.javaClass.simpleName}")
+            dir.listFiles()?.forEach { it.deleteRecursively() }
+            task.state = "fetching"
+            task.progress = -1.0
+            task.eta = -1
+            emit(task, force = true)
+            updateNotification(force = true)
+            return null
+        } finally {
+            task.call = null
         }
     }
 

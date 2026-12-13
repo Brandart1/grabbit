@@ -97,6 +97,7 @@ abstract class GrabbitActivity : FlutterActivity() {
                 "getShareTask" -> result.success(shareTask())
                 "startDownload" -> startDownload(call, result)
                 "getInfo" -> getInfo(call, result)
+                "getWorkerInfo" -> getWorkerInfo(call, result)
                 "cancelDownload" -> {
                     val taskId = call.argument<String>("taskId")
                         ?: return result.error("bad_args", "taskId missing", null)
@@ -257,6 +258,27 @@ abstract class GrabbitActivity : FlutterActivity() {
                 main.post { result.error(code, Errors.details(raw), null) }
             } finally {
                 if (infoProcess == processId) infoProcess = null
+            }
+        }
+    }
+
+    /**
+     * `getInfo` for TikTok links from the `grabbit-api` Worker (no yt-dlp). Errors:
+     * `unsupported` (not a TikTok link or the Worker is off) or `worker_failed`; Dart
+     * then asks `getInfo`.
+     */
+    private fun getWorkerInfo(call: MethodCall, result: MethodChannel.Result) {
+        val url = call.argument<String>("url")?.trim()
+        if (url.isNullOrEmpty()) return result.error("bad_args", "url missing", null)
+        if (!WorkerClient.enabled || !TikTok.isTikTok(url)) {
+            return result.error("unsupported", "Not a link for the Worker", null)
+        }
+        Ytdl.io.execute {
+            try {
+                val info = TikTok.infoMap(WorkerClient.resolve(url))
+                main.post { result.success(info) }
+            } catch (e: Throwable) {
+                main.post { result.error("worker_failed", e.message ?: e.javaClass.simpleName, null) }
             }
         }
     }

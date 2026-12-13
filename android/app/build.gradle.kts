@@ -1,3 +1,4 @@
+import java.util.Base64
 import java.util.Properties
 
 plugins {
@@ -16,6 +17,19 @@ val keyProps = Properties().apply {
 fun signingValue(prop: String, env: String): String? =
     keyProps.getProperty(prop) ?: System.getenv(env)?.takeIf { it.isNotEmpty() }
 val releaseStoreFile = signingValue("storeFile", "ANDROID_KEYSTORE_PATH")
+
+// TikTok resolver Worker (server/). Override at build time with
+// `flutter build apk --dart-define=GRABBIT_API=https://…` (empty turns the Worker path off).
+val defaultGrabbitApi = "https://grabbit-api.brandart1.workers.dev"
+val dartDefines: Map<String, String> = (project.findProperty("dart-defines") as String?)
+    ?.split(",")
+    ?.mapNotNull { encoded ->
+        runCatching { String(Base64.getDecoder().decode(encoded), Charsets.UTF_8) }.getOrNull()
+    }
+    ?.mapNotNull { it.split("=", limit = 2).takeIf { kv -> kv.size == 2 } }
+    ?.associate { it[0] to it[1] }
+    ?: emptyMap()
+val grabbitApi = dartDefines["GRABBIT_API"] ?: defaultGrabbitApi
 
 val youtubedlAndroid = "0.18.1"
 // Same version as video_player_android's ExoPlayer (media3 modules must match).
@@ -43,6 +57,11 @@ android {
         // No ndk.abiFilters here: Flutter sets them (arm64-v8a, armeabi-v7a, x86_64)
         // for fat builds and configures ABI splits itself for --split-per-abi.
         // Setting both would conflict.
+        buildConfigField("String", "GRABBIT_API", "\"${grabbitApi.replace("\"", "")}\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     signingConfigs {
@@ -97,6 +116,8 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:library:$youtubedlAndroid")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid")
     implementation("androidx.core:core-ktx:1.15.0")
+    // TikTok path: Worker API call and direct MP4 download with progress.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // Exact section cuts on the device (re-encode), independent of yt-dlp/ffmpeg.
     implementation("androidx.media3:media3-transformer:$media3")
     implementation("androidx.media3:media3-effect:$media3")

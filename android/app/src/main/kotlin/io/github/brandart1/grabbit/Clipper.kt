@@ -67,12 +67,38 @@ object Clipper {
         }
     }
 
+    /**
+     * Blocking. The audio track of the video [input] as AAC in an M4A [output]
+     * (TikTok MP4s have AAC audio, so this is a copy, not a re-encode).
+     * Same exceptions as [clip].
+     */
+    fun extractAudio(
+        context: Context,
+        input: File,
+        output: File,
+        cancelled: () -> Boolean,
+        onProgress: (Int) -> Unit,
+    ) {
+        output.delete()
+        try {
+            transform(context.applicationContext, input, output, null, true, cancelled, onProgress)
+            if (!output.isFile || output.length() == 0L) throw ClipException("The audio came out empty")
+        } catch (e: Throwable) {
+            output.delete()
+            when (e) {
+                is CancelledException, is ClipException -> throw e
+                else -> throw ClipException(e.message ?: e.javaClass.simpleName, e)
+            }
+        }
+    }
+
+    /** [range] null = the whole file. */
     @OptIn(UnstableApi::class)
     private fun transform(
         context: Context,
         input: File,
         output: File,
-        range: ClipRange,
+        range: ClipRange?,
         audioOnly: Boolean,
         cancelled: () -> Boolean,
         onProgress: (Int) -> Unit,
@@ -106,12 +132,14 @@ object Clipper {
                 val t = builder.build()
                 val item = MediaItem.Builder()
                     .setUri(Uri.fromFile(input))
-                    .setClippingConfiguration(
-                        MediaItem.ClippingConfiguration.Builder()
-                            .setStartPositionMs(range.startMs)
-                            .setEndPositionMs(range.endMs)
-                            .build()
-                    )
+                    .apply {
+                        if (range != null) setClippingConfiguration(
+                            MediaItem.ClippingConfiguration.Builder()
+                                .setStartPositionMs(range.startMs)
+                                .setEndPositionMs(range.endMs)
+                                .build()
+                        )
+                    }
                     .build()
                 val edited = EditedMediaItem.Builder(item).setRemoveVideo(audioOnly).build()
                 val composition = Composition.Builder(EditedMediaItemSequence.Builder(edited).build())
