@@ -3,6 +3,7 @@ package io.github.brandart1.grabbit
 import androidx.media3.common.C
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -179,6 +180,71 @@ class CopyCutTest {
     }
 
     @Test
+    fun keyframeAtTheStartStillGetsAnEditList() {
+        // 2.0 s is a keyframe: no negative times, so the muxer writes no edit list; one is
+        // added so the B-frame reference kept past the end stays hidden.
+        val src = fixture("h264-bframes.mp4")
+        val out = Files.createTempFile("cut", ".mp4").toFile()
+        CopyCutter.cut(src, out, ClipRange(2_000, 4_100), audioOnly = false, { false }) {}
+        val edits = elst(out)
+        assertEquals(2, edits.size)
+        edits.forEach { (duration, _) -> assertEquals(21_000L, duration) }
+        assertEquals(0L, edits.first().second) // video: media_time 0
+        assertEquals(2_100_000L, mvhdDurationUs(out))
+        val video = Mp4Probe.read(out).single { it.mime == "video/avc" }
+        assertEquals(0L, video.times.first())
+        // media3 shows exactly the frames 2.00 … 4.08 s.
+        assertEquals((0 until 53).map { it * 40_000L }, video.times.filter { it < 2_100_000 }.sorted())
+        out.delete()
+    }
+
+    @Test
+    fun cutsWebmToMp4WithoutReencoding() {
+        // VP9 + Opus (what a WebM full download has) are copied into MP4.
+        val src = fixture("vp9-opus.webm")
+        val out = Files.createTempFile("cut", ".mp4").toFile()
+        val report = CopyCutter.cut(src, out, ClipRange(1_100, 3_000), audioOnly = false, { false }) {}
+        assertTrue(report.covers(1_100_000, inputEnded = true))
+        val tracks = Mp4Probe.read(out)
+        val video = tracks.single { it.mime == "video/x-vnd.on2.vp9" }
+        assertEquals(-100_000L, video.times.first()) // keyframe at 1.0 s
+        assertTrue(tracks.any { it.mime == "audio/opus" })
+        // dOps: version 0, big-endian input sample rate 48000.
+        val b = out.readBytes()
+        val i = String(b, Charsets.ISO_8859_1).indexOf("dOps")
+        assertEquals(0, b[i + 4].toInt())
+        assertEquals(48_000, java.nio.ByteBuffer.wrap(b, i + 8, 4).int)
+        assertTrue(String(b, Charsets.ISO_8859_1).contains("vpcC"))
+        assertEquals(1_900_000L, mvhdDurationUs(out))
+        out.delete()
+    }
+
+    @Test
+    fun vp9ConfigFromAKeyframe() {
+        // Profile 0 keyframe header: marker 10, profile 00, show_existing 0, keyframe 0,
+        // show 1, error_res 0, sync 0x498342, color space 2 (BT.709), range 0.
+        val header = byteArrayOf(0x82.toByte(), 0x49, 0x83.toByte(), 0x42, 0x00)
+        val cp = Vp9Config.codecPrivate(header, 3840, 2160, 60f)!!
+        assertEquals(listOf(1, 1, 0, 2, 1, 51, 3, 1, 8, 4, 1, 1), cp.map { it.toInt() })
+        assertNull(Vp9Config.codecPrivate(byteArrayOf(0x86.toByte(), 0, 0, 0, 0), 640, 360, 30f)) // inter frame
+        assertEquals(40, Vp9Config.level(1920, 1080, 30f))
+        assertEquals(41, Vp9Config.level(1920, 1080, 60f))
+        assertEquals(31, Vp9Config.level(1280, 720, 30f))
+    }
+
+    @Test
+    fun opusHeadBecomesABigEndianDops() {
+        val head = byteArrayOf(
+            'O'.code.toByte(), 'p'.code.toByte(), 'u'.code.toByte(), 's'.code.toByte(),
+            'H'.code.toByte(), 'e'.code.toByte(), 'a'.code.toByte(), 'd'.code.toByte(),
+            1, 2, 0x38, 0x01, 0x80.toByte(), 0xBB.toByte(), 0, 0, 0, 0, 0,
+        )
+        val d = OpusConfig.forMuxer(head)!!
+        assertEquals(listOf(0, 2, 0x01, 0x38, 0, 0, 0xBB, 0x80, 0, 0, 0), d.drop(8).map { it.toInt() and 0xFF })
+        assertNull(OpusConfig.forMuxer(ByteArray(19)))
+    }
+
+    @Test
     fun cutsAudioOnlyToM4a() {
         val src = fixture("h264-bframes.mp4")
         val out = Files.createTempFile("cut", ".m4a").toFile()
@@ -219,6 +285,17 @@ class CopyCutTest {
      * Manual check against real files: GRABBIT_CUT_IN=<file> GRABBIT_CUT_OUT=<file>
      * GRABBIT_CUT_RANGE=<startMs>-<endMs> [GRABBIT_CUT_AUDIO=1].
      */
+    /** Manual: GRABBIT_PROBE=<mp4> prints what media3's Mp4Extractor reads (first times, frames around 0). */
+    @Test
+    fun manualProbe() {
+        val file = System.getenv("GRABBIT_PROBE")
+        assumeTrue(file != null)
+        for (track in Mp4Probe.read(File(file!!), maxSamples = 600)) {
+            println("GRABBIT_PROBE media3 ${track.mime} first=${track.times.first()} key=${track.keys.first()} " +
+                "aroundZero=${track.times.sorted().filter { it > -60_000 && it < 60_000 }}")
+        }
+    }
+
     @Test
     fun manualCut() {
         val input = System.getenv("GRABBIT_CUT_IN")

@@ -228,7 +228,12 @@ class SectionWriter(private val output: File, val startUs: Long, val endUs: Long
     }
 
     /** Adds a video or audio track; throws [Unsupported] for codecs MP4 can't hold here. */
-    fun addTrack(format: Format): Int {
+    fun addTrack(input: Format): Int {
+        var format = input
+        if (format.sampleMimeType == MimeTypes.AUDIO_OPUS && format.initializationData.isNotEmpty()) {
+            val dops = OpusConfig.forMuxer(format.initializationData[0]) ?: throw Unsupported("Opus header")
+            format = format.buildUpon().setInitializationData(listOf(dops)).build()
+        }
         val mime = format.sampleMimeType ?: throw Unsupported("track without MIME type")
         val video = MimeTypes.isVideo(mime)
         when {
@@ -493,5 +498,109 @@ object Mp4Durations {
         bb.putLong(0) // media_time
         bb.putShort(1).putShort(0) // rate 1.0
         return bb.array()
+    }
+}
+
+/**
+ * VP9 codec configuration for MP4 (`vpcC`) when the source has none (YouTube's WebM
+ * files carry no CodecPrivate): profile, bit depth and chroma subsampling from the
+ * first keyframe's uncompressed header, the level from the picture size and rate.
+ * Returned as Matroska CodecPrivate features (id, length 1, value), which media3's
+ * Mp4Muxer turns into the `vpcC` box.
+ */
+object Vp9Config {
+    /** VP9 levels (×10) with their max luma picture size and luma sample rate. */
+    private val levels = listOf(
+        Triple(10, 36_864L, 829_440L), Triple(11, 73_728L, 2_764_800L),
+        Triple(20, 122_880L, 4_608_000L), Triple(21, 245_760L, 9_216_000L),
+        Triple(30, 552_960L, 20_736_000L), Triple(31, 983_040L, 36_864_000L),
+        Triple(40, 2_228_224L, 83_558_400L), Triple(41, 2_228_224L, 160_432_128L),
+        Triple(50, 8_912_896L, 311_951_360L), Triple(51, 8_912_896L, 588_251_136L),
+        Triple(52, 8_912_896L, 1_176_502_272L), Triple(60, 35_651_584L, 1_176_502_272L),
+        Triple(61, 35_651_584L, 2_353_004_544L), Triple(62, 35_651_584L, 4_706_009_088L),
+    )
+
+    fun level(width: Int, height: Int, fps: Float): Int {
+        val picture = width.toLong() * height
+        val rate = (picture * (if (fps > 0) fps else 30f)).toLong()
+        return levels.firstOrNull { picture <= it.second && rate <= it.third }?.first ?: 62
+    }
+
+    /** The CodecPrivate for [keyframe] (one VP9 frame or superframe), or null if it is no keyframe. */
+    fun codecPrivate(keyframe: ByteArray, width: Int, height: Int, fps: Float): ByteArray? {
+        val r = Bits(keyframe)
+        if (r.read(2) != 2) return null // frame_marker
+        val profile = r.read(1) or (r.read(1) shl 1)
+        if (profile == 3) r.read(1)
+        if (r.read(1) == 1) return null // show_existing_frame
+        if (r.read(1) != 0) return null // not a keyframe
+        r.read(2) // show_frame, error_resilient_mode
+        if (r.read(24) != 0x498342) return null // sync code
+        var bitDepth = 8
+        if (profile >= 2) bitDepth = if (r.read(1) == 1) 12 else 10
+        val colorSpace = r.read(3)
+        // vpcC chroma_subsampling: 1 = 4:2:0 (colocated), 2 = 4:2:2, 3 = 4:4:4.
+        var subsampling = 1
+        if (colorSpace != 7) {
+            r.read(1) // color_range
+            if (profile == 1 || profile == 3) {
+                val x = r.read(1)
+                val y = r.read(1)
+                subsampling = when {
+                    x == 1 && y == 1 -> 1
+                    x == 1 -> 2
+                    else -> 3
+                }
+            }
+        } else subsampling = 3
+        return byteArrayOf(
+            1, 1, profile.toByte(),
+            2, 1, level(width, height, fps).toByte(),
+            3, 1, bitDepth.toByte(),
+            4, 1, subsampling.toByte(),
+        )
+    }
+
+    private class Bits(val b: ByteArray) {
+        var pos = 0
+        fun read(n: Int): Int {
+            var v = 0
+            repeat(n) {
+                val byte = pos ushr 3
+                if (byte >= b.size) throw IOException("VP9 header too short")
+                v = (v shl 1) or ((b[byte].toInt() ushr (7 - (pos and 7))) and 1)
+                pos++
+            }
+            return v
+        }
+    }
+}
+
+/**
+ * Opus in MP4: media3's Mp4Muxer writes the `dOps` box as the codec header's bytes
+ * after "OpusHead", but `dOps` is version 0 and big-endian while the Ogg/Matroska
+ * OpusHead is version 1 and little-endian (ffmpeg refuses such a file). This rewrites
+ * an OpusHead so that the muxer's output is a correct `dOps`.
+ */
+object OpusConfig {
+    fun forMuxer(head: ByteArray): ByteArray? {
+        if (head.size < 19 || String(head, 0, 8, Charsets.ISO_8859_1) != "OpusHead") return null
+        val le = ByteBuffer.wrap(head).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val channels = head[9]
+        val preSkip = le.getShort(10)
+        val rate = le.getInt(12)
+        val gain = le.getShort(16)
+        val family = head[18]
+        val rest = if (family.toInt() != 0) head.copyOfRange(19, minOf(head.size, 21 + (channels.toInt() and 0xFF))) else ByteArray(0)
+        val out = ByteBuffer.allocate(8 + 11 + rest.size) // big-endian
+        out.put("OpusHead".toByteArray(Charsets.ISO_8859_1))
+        out.put(0) // dOps version
+        out.put(channels)
+        out.putShort(preSkip)
+        out.putInt(rate)
+        out.putShort(gain)
+        out.put(family)
+        out.put(rest)
+        return out.array()
     }
 }

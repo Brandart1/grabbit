@@ -55,12 +55,17 @@ object CopyCutter {
         val writer = SectionWriter(output, startUs, endUs)
         try {
             FilesInput(listOf(input)).use { files ->
-                val extractor = sniff(files) ?: throw SectionWriter.Unsupported("container not recognized")
+                sniff(files) ?: throw SectionWriter.Unsupported("container not recognized")
+                val vp9Config = vp9ConfigIfMissing(files, cancelled)
+                val extractor = sniff(files)!!
                 var lastPct = -1
                 val result = read(files, extractor, seekToUs = maxOf(0L, startUs - SEEK_BEFORE_US), cancelled,
                     object : Handler {
                         override fun tracks(formats: List<Format?>): IntArray = IntArray(formats.size) { i ->
-                            val f = formats[i]
+                            var f = formats[i]
+                            if (f != null && f.sampleMimeType == MimeTypes.VIDEO_VP9 && f.initializationData.isEmpty() && vp9Config != null) {
+                                f = f.buildUpon().setInitializationData(listOf(vp9Config)).build()
+                            }
                             val mime = f?.sampleMimeType
                             when {
                                 f == null || mime == null -> -1
@@ -95,6 +100,36 @@ object CopyCutter {
             writer.abort()
             throw e
         }
+    }
+
+    /**
+     * VP9 in WebM usually has no codec configuration, which MP4 needs (`vpcC`): made
+     * from the first keyframe ([Vp9Config]); null when not needed or not possible.
+     */
+    private fun vp9ConfigIfMissing(files: FilesInput, cancelled: () -> Boolean): ByteArray? {
+        var format: Format? = null
+        var config: ByteArray? = null
+        var finished = false
+        val extractor = sniff(files) ?: return null
+        read(files, extractor, seekToUs = 0, cancelled, object : Handler {
+            override fun tracks(formats: List<Format?>): IntArray {
+                format = formats.firstOrNull {
+                    it?.sampleMimeType == MimeTypes.VIDEO_VP9 && it.initializationData.isEmpty()
+                }
+                if (format == null) finished = true
+                return IntArray(formats.size) { if (formats[it] === format) 0 else -1 }
+            }
+
+            override fun sample(track: Int, timeUs: Long, flags: Int, data: ByteArray) {
+                if (finished || flags and C.BUFFER_FLAG_KEY_FRAME == 0) return
+                val f = format!!
+                config = runCatching { Vp9Config.codecPrivate(data, f.width, f.height, f.frameRate) }.getOrNull()
+                finished = true
+            }
+
+            override fun done() = finished
+        })
+        return config
     }
 
     /**
@@ -143,18 +178,18 @@ object CopyCutter {
     ): ReadResult {
         val outputs = ArrayList<SampleCollector>()
         var seekMap: SeekMap? = null
-        var ended = false
         var mapping: IntArray? = null
+        fun map(): IntArray = mapping ?: handler.tracks(outputs.map { it.format }).also { mapping = it }
         val out = object : ExtractorOutput {
             override fun track(id: Int, type: Int): TrackOutput =
                 SampleCollector(outputs.size) { index, timeUs, flags, data ->
-                    val m = mapping ?: throw IOException("sample before the track list")
-                    val target = m.getOrElse(index) { -1 }
+                    // Some extractors (fragmented MP4) deliver samples without endTracks first.
+                    val target = map().getOrElse(index) { -1 }
                     if (target >= 0) handler.sample(target, timeUs, flags, data)
                 }.also { outputs += it }
 
             override fun endTracks() {
-                ended = true
+                map()
             }
 
             override fun seekMap(map: SeekMap) {
@@ -169,10 +204,7 @@ object CopyCutter {
             var reachedEnd = false
             while (true) {
                 if (cancelled()) throw InterruptedException("cancelled")
-                if (mapping == null && ended) {
-                    mapping = handler.tracks(outputs.map { it.format })
-                    if (mapping!!.none { it >= 0 }) return ReadResult(noTracks = true, reachedEnd = false)
-                }
+                if (mapping?.none { it >= 0 } == true) return ReadResult(noTracks = true, reachedEnd = false)
                 val map = seekMap
                 if (!seeked && map != null && mapping != null) {
                     seeked = true
@@ -194,10 +226,7 @@ object CopyCutter {
                     input = DefaultExtractorInput(files.readerAt(position.position), position.position, files.length)
                 }
             }
-            if (mapping == null) {
-                mapping = handler.tracks(outputs.map { it.format })
-                if (mapping!!.none { it >= 0 }) return ReadResult(noTracks = true, reachedEnd = reachedEnd)
-            }
+            if (map().none { it >= 0 }) return ReadResult(noTracks = true, reachedEnd = reachedEnd)
             return ReadResult(noTracks = false, reachedEnd = reachedEnd)
         } finally {
             extractor.release()

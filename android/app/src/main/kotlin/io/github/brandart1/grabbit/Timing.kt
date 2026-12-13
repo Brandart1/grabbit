@@ -17,8 +17,8 @@ object Timing {
     /** Logs "<phase> <ms> ms <details>". */
     fun log(phase: String, sinceNanos: Long, details: String = "") {
         val line = "$phase ${ms(sinceNanos)} ms" + if (details.isEmpty()) "" else " $details"
-        // android.util.Log is a stub in JVM unit tests.
-        runCatching { Log.i(TAG, line) }
+        // android.util.Log is a stub in JVM unit tests: print there instead.
+        runCatching { Log.i(TAG, line) }.onFailure { println("$TAG $line") }
     }
 
     fun note(message: String) {
