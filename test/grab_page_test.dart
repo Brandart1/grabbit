@@ -107,6 +107,20 @@ void main() {
     expect(prefs.getKeys().where((k) => k.contains('history')), isEmpty);
   });
 
+  testWidgets('History tells a Max grab from a Best grab of the same video', (tester) async {
+    final d = await pumpApp(tester, {});
+    d.history = '[{"title":"Clip","url":"https://youtu.be/abc123","path":"/d/max.mp4","mimeType":"video/mp4",'
+        '"format":"mp4","date":"2026-12-11T10:00:00.000","width":3840,"height":2160,"videoCodec":"VP9","quality":"max"},'
+        '{"title":"Clip","url":"https://youtu.be/abc123","path":"/d/best.mp4","mimeType":"video/mp4",'
+        '"format":"mp4","date":"2026-12-11T09:00:00.000","width":1920,"height":1080,"videoCodec":"H.264","quality":"best"}]';
+    d.controller.add(const DownloadEvent(taskId: 'x', state: DownloadState.done, filePath: '/d/max.mp4', mimeType: 'video/mp4', notified: true));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('History'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('MP4 · 2160p VP9 · Max'), findsOneWidget);
+    expect(find.textContaining('MP4 · 1080p H.264 · Best'), findsOneWidget);
+  });
+
   testWidgets('a download finished elsewhere (share pop-up) shows up in History', (tester) async {
     final d = await pumpApp(tester, {});
     d.history = historyJson('/d/shared.mp4');

@@ -248,7 +248,25 @@ class HistoryEntry {
     this.clip,
     List<HistoryFile>? files,
     this.thumbnail,
+    this.width,
+    this.height,
+    this.videoCodec,
+    this.audioKbps,
+    this.quality,
   }) : _files = files; // ignore: prefer_initializing_formals
+
+  /// What the file really is (recorded since 2.0.0-alpha.8; null in older entries).
+  final int? width;
+  final int? height;
+
+  /// "H.264", "VP9", … of the file's video track.
+  final String? videoCodec;
+
+  /// Bitrate of an audio file's sound.
+  final int? audioKbps;
+
+  /// The quality setting the grab used (wire value: max, best, 1080, 720, smallest).
+  final String? quality;
 
   final String title;
   final String url;
@@ -287,6 +305,11 @@ class HistoryEntry {
         if (clip != null) 'clipEndMs': clip!.endMs,
         if (_files != null) 'files': [for (final f in _files) {'path': f.path, 'mimeType': f.mimeType}],
         if (thumbnail != null) 'thumbnail': thumbnail,
+        if (width != null) 'width': width,
+        if (height != null) 'height': height,
+        if (videoCodec != null) 'videoCodec': videoCodec,
+        if (audioKbps != null) 'audioKbps': audioKbps,
+        if (quality != null) 'quality': quality,
       };
 
   factory HistoryEntry.fromJson(Map<String, dynamic> j) => HistoryEntry(
@@ -300,7 +323,30 @@ class HistoryEntry {
         clip: _clipOf(j['clipStartMs'], j['clipEndMs']),
         files: _filesOf(j['files']),
         thumbnail: j['thumbnail'] as String?,
+        width: (j['width'] as num?)?.toInt(),
+        height: (j['height'] as num?)?.toInt(),
+        videoCodec: j['videoCodec'] as String?,
+        audioKbps: (j['audioKbps'] as num?)?.toInt(),
+        quality: j['quality'] as String?,
       );
+
+  /// For the History list: "MP4 · 2160p VP9 · Max", "M4A · 128 kbps"; entries without
+  /// the recorded details (older ones, pictures) show [formatLabel] as before.
+  String get detailLabel {
+    final hasVideo = width != null && height != null && width! > 0 && height! > 0;
+    if (!hasVideo && videoCodec == null && audioKbps == null && quality == null) return formatLabel(format);
+    final parts = <String>[format.toUpperCase()];
+    final picture = [
+      // Short side, so a portrait 1080×1920 TikTok is "1080p" like a landscape one.
+      if (hasVideo) '${width! < height! ? width : height}p',
+      if (videoCodec != null) videoCodec!,
+    ].join(' ');
+    if (picture.isNotEmpty) parts.add(picture);
+    if (audioKbps != null && audioKbps! > 0) parts.add('$audioKbps kbps');
+    final q = quality == null ? null : qualityShortLabel(quality!);
+    if (q != null) parts.add(q);
+    return parts.join(' · ');
+  }
 
   static List<HistoryFile>? _filesOf(Object? list) {
     if (list is! List) return null;
@@ -338,6 +384,16 @@ const maxParallelDownloads = 2;
 
 /// Shown when "keep a copy" was on but the copy could not be saved.
 const copyFailedText = "Couldn't save a copy to your gallery.";
+
+/// The quality setting in a History line: Max, Best, ≤1080p, ≤720p, Smallest.
+String? qualityShortLabel(String wire) => switch (wire) {
+      'max' => 'Max',
+      'best' => 'Best',
+      '1080' => '≤1080p',
+      '720' => '≤720p',
+      'smallest' => 'Smallest',
+      _ => null,
+    };
 
 /// "MP4 video", "JPG pictures", … for a history entry's `format`.
 String formatLabel(String wire) {

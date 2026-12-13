@@ -798,7 +798,7 @@ class _HistoryPageState extends State<HistoryPage> {
           itemBuilder: (context, i) {
             final e = list[i];
             final ok = _exists[e.path] ?? true;
-            final fmt = formatLabel(e.format);
+            final fmt = e.detailLabel;
             final d = widget.state.downloader;
             return Dismissible(
               key: ValueKey('${e.path}|${e.date.toIso8601String()}'),

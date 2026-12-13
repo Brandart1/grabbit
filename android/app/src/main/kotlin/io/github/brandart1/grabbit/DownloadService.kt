@@ -476,6 +476,9 @@ class DownloadService : Service() {
                     files = if (pictureFiles != null) files.map { it.absolutePath }.zip(mimes) else null,
                     thumbnail = if (pictureFiles != null) files.zip(mimes)
                         .firstOrNull { it.second.startsWith("image/") }?.first?.absolutePath else null,
+                    facts = if (pictureFiles == null) MediaFacts.probe(files[0]) else null,
+                    // The quality setting only means something for video.
+                    quality = task.quality.takeIf { pictureFiles == null && !Formats.isAudio(task.format) },
                 )
             }.onFailure { Log.e(TAG, "history write failed", it) }
 

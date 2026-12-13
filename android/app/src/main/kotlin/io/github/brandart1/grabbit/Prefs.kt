@@ -88,6 +88,8 @@ object HistoryJson {
         clip: ClipRange? = null,
         files: List<Pair<String, String>>? = null,
         thumbnail: String? = null,
+        facts: MediaFacts? = null,
+        quality: String? = null,
     ): JSONObject = JSONObject()
         .put("title", title).put("url", url).put("path", path)
         .put("mimeType", mimeType).put("format", format).put("date", date)
@@ -99,6 +101,13 @@ object HistoryJson {
                 })
             }
             if (thumbnail != null) put("thumbnail", thumbnail)
+            // What the file really is (History shows "MP4 · 2160p VP9 · Max").
+            if (facts != null) {
+                if (facts.width > 0 && facts.height > 0) put("width", facts.width).put("height", facts.height)
+                if (facts.videoCodec != null) put("videoCodec", facts.videoCodec)
+                if (facts.audioKbps > 0) put("audioKbps", facts.audioKbps)
+            }
+            if (quality != null) put("quality", quality)
         }
 
     private fun parse(json: String?): List<JSONObject> = runCatching {
@@ -149,10 +158,12 @@ object HistoryStore {
         clip: ClipRange? = null,
         files: List<Pair<String, String>>? = null,
         thumbnail: String? = null,
+        facts: MediaFacts? = null,
+        quality: String? = null,
     ) {
         // Local time without a zone, like Dart's DateTime.now().toIso8601String().
         val date = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US).format(Date())
-        val entry = HistoryJson.entry(title, url, path, mimeType, format, date, clip, files, thumbnail)
+        val entry = HistoryJson.entry(title, url, path, mimeType, format, date, clip, files, thumbnail, facts, quality)
         prefs(context).edit().putString(KEY, HistoryJson.add(json(context), entry)).apply()
     }
 

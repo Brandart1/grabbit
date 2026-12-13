@@ -121,6 +121,24 @@ void main() {
       expect(back.single.host, 'youtube.com');
       expect(back.single.date, DateTime(2026, 12, 11, 10, 0, 0, 123));
     });
+    test('quality details: recorded ones are shown, old entries keep the format label', () {
+      final back = HistoryEntry.decodeList(
+        '[{"title":"4K","url":"u","path":"/d/a.mp4","mimeType":"video/mp4","format":"mp4",'
+        '"date":"2026-12-11T10:00:00.000","width":3840,"height":2160,"videoCodec":"VP9","quality":"max"},'
+        '{"title":"Tok","url":"u","path":"/d/b.mp4","mimeType":"video/mp4","format":"mp4",'
+        '"date":"2026-12-11T10:00:00.000","width":1080,"height":1920,"videoCodec":"H.264","quality":"best"},'
+        '{"title":"Song","url":"u","path":"/d/c.m4a","mimeType":"audio/mp4","format":"m4a",'
+        '"date":"2026-12-11T10:00:00.000","audioKbps":128}]',
+      );
+      expect(back[0].detailLabel, 'MP4 · 2160p VP9 · Max');
+      expect(back[1].detailLabel, 'MP4 · 1080p H.264 · Best');
+      expect(back[2].detailLabel, 'M4A · 128 kbps');
+      expect(e.detailLabel, 'MP4 video');
+      // Round trip keeps the details.
+      final again = HistoryEntry.decodeList(HistoryEntry.encodeList(back));
+      expect(again[0].detailLabel, 'MP4 · 2160p VP9 · Max');
+      expect(qualityShortLabel('720'), '≤720p');
+    });
     test('garbage decodes to empty', () {
       expect(HistoryEntry.decodeList('not json'), isEmpty);
       expect(HistoryEntry.decodeList(null), isEmpty);
