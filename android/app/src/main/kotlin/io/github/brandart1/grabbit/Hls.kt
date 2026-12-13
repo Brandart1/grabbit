@@ -340,34 +340,23 @@ object Adts {
 }
 
 /**
- * Where things are in the assembled section file. Measured against YouTube's DASH
+ * The time base of YouTube's HLS segments ("video time"). Measured against YouTube's DASH
  * files (frame MD5s and audio samples, homelab 2026-12): a video frame's time in the
  * video is its TS PTS minus the first keyframe's PTS−DTS (the encoder's reorder delay,
  * which the DASH MP4 hides with an edit list; 0.04 s at 25 fps with one B-frame), and
  * the time of an audio frame is its ID3 timestamp (+ 1024 samples per frame) as is.
  *
- * The file starts at the first video keyframe: file time 0 = video time [windowStartUs]
- * = that keyframe's DTS. Audio frames before it are dropped.
+ * [HlsAssembler] passes these video times to the [SectionWriter], which cuts the
+ * section out of them.
  */
 object HlsTiming {
-    /** Video time (µs) of file time 0, from the first keyframe's DTS (90 kHz). */
+    /** Video time (µs) of the first keyframe's DTS (90 kHz); TS frames count from there. */
     fun windowStartUs(firstKeyframeDts: Long): Long = Hls.ticksToUs(firstKeyframeDts)
 
-    /** File time of a video frame. */
+    /** Time of a video frame after the first keyframe's DTS. */
     fun videoUs(pts: Long, firstKeyframePts: Long): Long = Hls.ticksToUs(pts - firstKeyframePts)
 
     /** Video time of frame [n] of an audio segment whose first frame is at [timestampTicks]. */
     fun audioVideoTimeUs(timestampTicks: Long, n: Int, sampleRate: Int, samplesPerFrame: Int = 1024): Long =
         Hls.ticksToUs(timestampTicks) + n.toLong() * samplesPerFrame * 1_000_000 / sampleRate
-
-    /**
-     * The section [range] (video time, ms) inside the file whose time 0 is video time
-     * [windowStartUs]; rounded to whole ms (the cut is exact to the frame anyway).
-     */
-    fun cutRange(range: ClipRange, windowStartUs: Long): ClipRange {
-        val start = Math.floorDiv(range.startMs * 1000 - windowStartUs + 500, 1000)
-        val end = Math.floorDiv(range.endMs * 1000 - windowStartUs + 500, 1000)
-        require(start >= 0) { "the file starts after the section" }
-        return ClipRange(start, end)
-    }
 }

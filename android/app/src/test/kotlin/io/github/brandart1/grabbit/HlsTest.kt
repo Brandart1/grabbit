@@ -122,26 +122,6 @@ class HlsTest {
     }
 
     @Test
-    fun cutRangeInTheFile() {
-        // Measured on YouTube: window from the keyframe with DTS 1794.000 s; section 1800–2040 s.
-        val start = HlsTiming.windowStartUs(161_460_000)
-        assertEquals(ClipRange(6_000, 246_000), HlsTiming.cutRange(ClipRange(1_800_000, 2_040_000), start))
-        // Sub-millisecond starts round to the nearest ms.
-        assertEquals(ClipRange(1, 1001), HlsTiming.cutRange(ClipRange(1000, 2000), 999_400))
-        assertEquals(ClipRange(0, 1000), HlsTiming.cutRange(ClipRange(1000, 2000), 999_600))
-        try {
-            HlsTiming.cutRange(ClipRange(1000, 2000), 1_200_000)
-            fail("a file starting after the section must be refused")
-        } catch (e: IllegalArgumentException) {
-        }
-        // A video frame shows at PTS − first keyframe PTS; audio at its own timestamp.
-        assertEquals(40_000L, HlsTiming.videoUs(161_463_600 + 3600, 161_463_600))
-        assertEquals(1_794_020_133L + 23_219, HlsTiming.audioVideoTimeUs(161_461_812, 1, 44100))
-    }
-
-    // ---- H.264 / TS ---------------------------------------------------------------------------
-
-    @Test
     fun nalUnits() {
         val au = byteArrayOf(0, 0, 0, 1, 9, 0x10, 0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 7, 7)
         assertEquals(listOf(9, 7, 8, 5), H264.types(au))

@@ -129,5 +129,10 @@ class SectionSelectionTest {
         }
         // HLS first for best video.
         assertTrue(Formats.sectionSelection("mp4", "best", w)[1].startsWith("bv*[protocol^=m3u8]"))
+        // Max: HLS first too, sorted by resolution before codec (YouTube's 1440p/2160p HLS is VP9).
+        val max = Formats.sectionSelection("mp4", "max", w)
+        assertTrue(max[1].startsWith("bv*[protocol^=m3u8]"))
+        assertTrue(max[3].startsWith("res,"))
+        assertTrue(Formats.sectionSelection("mp4", "best", w)[3].startsWith("vcodec:h264,res"))
     }
 }

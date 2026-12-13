@@ -84,9 +84,10 @@ object Formats {
      * this fails.
      *
      * Video (mp4 and webm, whose sections are MP4 anyway): H.264 first up to the chosen
-     * quality (YouTube has it up to 1080p), so the Transformer's trim optimization can
-     * apply and the phone decodes in hardware; "max" keeps resolution first. HLS (m3u8)
-     * video is preferred: ffmpeg fetches it segment by segment, while YouTube throttles
+     * quality (YouTube has it up to 1080p; plays everywhere); "max" keeps resolution
+     * first, which on YouTube means the VP9 HLS variants (fMP4, up to 2160p) that
+     * [HlsSection] downloads in parallel too. Sections are copied, never re-encoded
+     * ([SectionWriter]), so the codec stays. HLS (m3u8) video is preferred: ffmpeg fetches it segment by segment, while YouTube throttles
      * its single open-ended request for a DASH file to about 1.8× playback speed
      * (measured: a 60 s 720p section took 15 s over HLS and 40 s over DASH). Formats
      * whose codec yt-dlp doesn't know (YouTube's IAMF and HLS audio) are avoided first.
