@@ -1,0 +1,15 @@
+// Deployed with the Cloudflare API so far; this file keeps the same settings
+// for `npx wrangler deploy` later.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "grabbit-api",
+  "main": "src/index.js",
+  "compatibility_date": "2025-11-01",
+  "workers_dev": true,
+  // Per client IP (CF-Connecting-IP), counted per Cloudflare location.
+  "ratelimits": [
+    { "name": "RATE_LIMITER", "namespace_id": "4101", "simple": { "limit": 30, "period": 60 } }
+  ],
+  // No request logging beyond Cloudflare's defaults.
+  "observability": { "enabled": false }
+}

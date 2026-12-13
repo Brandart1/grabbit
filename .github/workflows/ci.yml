@@ -34,6 +34,16 @@ jobs:
       - run: flutter analyze
       - run: flutter test
 
+  server:
+    name: Worker tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Node from the runner image (20+); the Worker has no dependencies.
+      - name: node --test
+        working-directory: server
+        run: node --test
+
   android:
     name: Build APK & Kotlin unit tests
     runs-on: ubuntu-latest
