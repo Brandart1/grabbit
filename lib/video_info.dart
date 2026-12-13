@@ -38,8 +38,9 @@ class VideoInfo {
   /// without an estimate is missing. See `sizes` in docs/channel-contract.md.
   final Map<String, int> sizes;
 
-  /// An Instagram post read by our own extractor (`getPostInfo`): how many pictures
-  /// and videos it has. Both 0 for anything else.
+  /// A post with pictures: an Instagram post read by our own extractor (`getPostInfo`)
+  /// or a TikTok photo slideshow (`getWorkerInfo`): how many pictures and videos it
+  /// has. Both 0 for anything else.
   final int imageCount;
   final int videoCount;
 

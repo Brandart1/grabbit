@@ -107,7 +107,7 @@ enum VideoKind {
 
 /// How the pictures of an Instagram post are saved.
 enum ImageFormat {
-  jpg('jpg', 'JPG', 'JPG (original, as Instagram sends it)'),
+  jpg('jpg', 'JPG', 'JPG (original, as the site sends it)'),
   png('png', 'PNG', 'PNG (lossless, bigger files)'),
   webp('webp', 'WebP', 'WebP (high quality, small files)');
 
@@ -183,7 +183,7 @@ class AppSettings {
   final Quality quality;
   final bool keepCopy;
 
-  /// Pictures of Instagram posts.
+  /// Pictures of picture posts (Instagram posts, TikTok photo slideshows).
   final ImageFormat imageFormat;
 
   /// Per-kind video defaults; a missing kind uses [format]/[quality].

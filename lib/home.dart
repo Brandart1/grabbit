@@ -155,7 +155,8 @@ class _GrabPageState extends State<GrabPage> {
   /// The link's kind; its defaults are preselected.
   LinkKind get _kind => linkKindOf(_infoUrl ?? '');
 
-  /// An Instagram post with pictures (known once its info has loaded): the format
+  /// A post with pictures (Instagram post or TikTok photo slideshow; known once its
+  /// info has loaded): the format
   /// choice becomes JPG / PNG / WebP.
   bool get _imagePost => _info?.isImagePost == true && _info!.url == _infoUrl;
 
@@ -298,7 +299,7 @@ class _GrabPageState extends State<GrabPage> {
         const SizedBox(height: 4),
         Text(
           '${_info!.videoCount > 0 ? 'Videos in the post are saved as MP4. ' : ''}'
-          'Your default for Instagram posts is set in Settings.',
+          'Your default for picture posts is set in Settings.',
           key: const Key('grab-image-hint'),
           style: t.textTheme.bodySmall,
         ),
@@ -800,7 +801,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             for (final kind in VideoKind.values) _kindDefault(context, kind),
             ListTile(
-              title: const Text('Instagram posts (pictures)'),
+              title: const Text('Picture posts'),
               subtitle: DropdownButton<ImageFormat>(
                 key: const Key('default-image-format'),
                 isExpanded: true,
@@ -814,7 +815,8 @@ class _SettingsPageState extends State<SettingsPage> {
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),
               child: Text(
-                '$qualityHint Videos inside Instagram posts are saved as MP4.',
+                '$qualityHint Picture posts are Instagram posts with pictures and TikTok photo slideshows; '
+                'videos inside Instagram posts are saved as MP4.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ),

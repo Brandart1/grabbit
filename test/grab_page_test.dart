@@ -71,7 +71,7 @@ void main() {
       find.descendant(of: find.byType(SettingsPage), matching: find.text('Best (most compatible)'), skipOffstage: false),
       findsNWidgets(4),
     );
-    final hint = find.textContaining('Max can be 4K, but may not play everywhere. Videos inside');
+    final hint = find.textContaining('Max can be 4K, but may not play everywhere. Picture posts');
     await showInSettings(tester, hint);
     expect(hint, findsOneWidget);
   });

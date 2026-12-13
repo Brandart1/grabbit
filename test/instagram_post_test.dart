@@ -95,6 +95,34 @@ void main() {
       expect(d.lastStart?.containsKey('clipStartMs'), isFalse);
     });
 
+    testWidgets('a TikTok photo slideshow switches to picture formats too', (tester) async {
+      final d = await pumpApp(tester, {'flutter.imageFormat': 'png', 'flutter.format.tiktok': 'mp3'});
+      const slideshow = 'https://www.tiktok.com/@someone/photo/7000000000000000002';
+      infos.infos[slideshow] = const VideoInfo(url: slideshow, title: 'Photos by @someone', imageCount: 4);
+      await enterLink(tester, slideshow);
+
+      expect(find.text('4 pictures'), findsOneWidget);
+      expect(find.byKey(const Key('grab-image-format')), findsOneWidget);
+      expect(find.byKey(const Key('grab-format')), findsNothing);
+      expect(find.textContaining('Videos in the post'), findsNothing);
+      expect(find.textContaining('Your default for picture posts is set in Settings.'), findsOneWidget);
+      final segments = tester.widget<SegmentedButton<ImageFormat>>(find.byKey(const Key('grab-image-format')));
+      expect(segments.selected, {ImageFormat.png});
+      await tapGrab(tester);
+      expect(d.lastStart?['url'], slideshow);
+      expect(d.lastStart?['imageFormat'], 'png');
+      expect(d.lastStart?['format'], 'mp3', reason: "the TikTok video default is sent along unchanged");
+    });
+
+    testWidgets('Settings: one picture default named "Picture posts"', (tester) async {
+      await pumpApp(tester, {});
+      await tester.tap(find.text('Settings'));
+      await tester.pumpAndSettle();
+      await showInSettings(tester, find.textContaining('TikTok photo slideshows'));
+      expect(find.text('Picture posts'), findsOneWidget);
+      expect(find.textContaining('TikTok photo slideshows'), findsOneWidget);
+    });
+
     testWidgets('a post with only a video keeps the video choices', (tester) async {
       await pumpApp(tester, {});
       infos.infos[post] = const VideoInfo(url: post, title: 'Clip', durationMs: 8000);
@@ -305,6 +333,20 @@ void main() {
       ytdlp.infos[reel] = const VideoInfo(url: reel, durationMs: 5000);
       await source.getInfo(reel);
       expect(posts.asked, isNot(contains(reel)));
+    });
+
+    test('TikTok photo slideshows come from the Worker; yt-dlp is not asked', () async {
+      final worker = FakeInfoSource();
+      final ytdlp = FakeInfoSource();
+      final source = PreferWorkerInfoSource(worker: worker, posts: FakeInfoSource(), fallback: ytdlp);
+      const slideshow = 'https://vm.tiktok.com/ZGdhVW3cu/';
+      worker.infos[slideshow] = VideoInfo.fromMap(slideshow, {
+        'title': 'Photos by @someone', 'durationMs': null, 'previewUrl': null, 'imageCount': 3, 'videoCount': 0, 'sizes': {},
+      });
+      final info = await source.getInfo(slideshow);
+      expect(info.isImagePost, isTrue);
+      expect(info.canSection, isFalse);
+      expect(ytdlp.asked, isEmpty);
     });
 
     test('getPostInfo map', () {
