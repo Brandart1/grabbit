@@ -396,12 +396,12 @@ skip yt-dlp when possible:
   - yt-dlp sites: the info JSON (cached `getInfo`, else `yt-dlp -J`); `SmallCopy.pickFormats` (JVM-tested): H.264 video (≤ 1080
     short side) with AAC sound (one format or video + audio), size = `filesize`/`filesize_approx` (scaled to a section) else
     `tbr` × seconds; the highest resolution whose estimate is ≤ 95 % of the target (bigger estimate at equal resolution);
-    never below 360p while 360p or more exists; nothing fits → the smallest 360p (or the lowest available ≥ 360p) with
+    never above the original's short side (but at least 360p) and never below 360p while 360p or more exists; nothing fits → the smallest 360p (or the lowest available ≥ 360p) with
     `overTarget`. Full video: yt-dlp `-f <ids> --merge-output-format mp4 --remux-video mp4 --load-info-json` (retried once without
     the cached info). **Section** (History `clipStartMs`/`clipEndMs`): HLS formats only when the info has HLS (YouTube) → the own
     HLS section path (`HlsSection`, parallel segments, cut while assembling at the same range); else yt-dlp `--download-sections`
     with the chosen ids + the copy cut (`cutSection`) at the same range.
-  - TikTok: the Worker's MP4s with sound (`SmallCopy.pickTikTok`: H.264 first, ≤ 1080, size scaled to a section, highest that
+  - TikTok: the Worker's MP4s with sound (`SmallCopy.pickTikTok`: H.264 first, ≤ 1080 and ≤ the original, size scaled to a section, highest that
     fits, else the smallest with `overTarget`), downloaded from TikTok's CDN, a section copy-cut afterwards.
   - Events: `fetching` → `running` (progress/ETA) → `clipping` (sections); `overTarget`/`expectedBytes` set as soon as the choice
     is made. Dart's dialog shows "Finding a smaller version… / Downloading a smaller version… N % / Cutting the section…" and,

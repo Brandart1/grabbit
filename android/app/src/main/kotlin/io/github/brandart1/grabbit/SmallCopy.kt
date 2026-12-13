@@ -201,10 +201,13 @@ object SmallCopy {
      */
     fun pickFormats(
         formats: List<Fmt>, seconds: Double, wholeSeconds: Double, targetBytes: Long, hlsOnly: Boolean,
+        /** Never above the original (its short side; 0 = unknown), and never above 1080p. */
+        maxShortSide: Int = 1080,
     ): Pick? {
+        val cap = if (maxShortSide in 1..1080) maxOf(maxShortSide, MIN_SHORT_SIDE) else 1080
         if (seconds <= 0) return null
         val audios = formats.filter { !it.hasVideo && it.isAac && (!hlsOnly || it.isHls) }
-        val videos = formats.filter { it.hasVideo && it.isH264 && it.shortSide in 1..1080 && (!hlsOnly || it.isHls) }
+        val videos = formats.filter { it.hasVideo && it.isH264 && it.shortSide in 1..cap && (!hlsOnly || it.isHls) }
         val combos = mutableListOf<Pick>()
         for (v in videos) {
             val vBytes = v.bytesFor(seconds, wholeSeconds) ?: continue
@@ -237,8 +240,11 @@ object SmallCopy {
      * the estimate is proportional), highest resolution ≤ 1080p; nothing fits → the
      * smallest. Null when there are none.
      */
-    fun pickTikTok(formats: List<TikTok.Format>, seconds: Double, wholeSeconds: Double, targetBytes: Long): Pair<TikTok.Format, Boolean>? {
-        val withSound = formats.filter { it.hasAudio && it.shortSide <= 1080 }
+    fun pickTikTok(
+        formats: List<TikTok.Format>, seconds: Double, wholeSeconds: Double, targetBytes: Long, maxShortSide: Int = 1080,
+    ): Pair<TikTok.Format, Boolean>? {
+        val cap = if (maxShortSide in 1..1080) maxOf(maxShortSide, MIN_SHORT_SIDE) else 1080
+        val withSound = formats.filter { it.hasAudio && it.shortSide <= cap }.ifEmpty { formats.filter { it.hasAudio } }
         val candidates = withSound.filter { it.isH264 }.ifEmpty { withSound }
         if (candidates.isEmpty()) return null
         fun estimate(f: TikTok.Format): Long = when {

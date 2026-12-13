@@ -191,6 +191,16 @@ class SmallCopyTest {
     }
 
     @Test
+    fun neverAboveTheOriginal() {
+        val (formats, d) = SmallCopy.formatsOf(info(240))
+        // A 480p original: 1080p would fit, but the copy stays at 480p.
+        assertEquals(480, SmallCopy.pickFormats(formats, 240.0, d, target, false, maxShortSide = 480)!!.shortSide)
+        // A 240p original still gets 360p at least (the floor), unknown = 1080p cap.
+        assertEquals(360, SmallCopy.pickFormats(formats, 240.0, d, target, false, maxShortSide = 240)!!.shortSide)
+        assertEquals(1080, SmallCopy.pickFormats(formats, 240.0, d, target, false, maxShortSide = 0)!!.shortSide)
+    }
+
+    @Test
     fun nothingUsable() {
         val vp9Only = SmallCopy.formatsOf(
             """{"duration":60,"formats":[{"format_id":"1","vcodec":"vp9","acodec":"opus","height":720,"width":1280,"tbr":900,"protocol":"https"}]}""",

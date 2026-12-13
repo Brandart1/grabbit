@@ -574,7 +574,7 @@ class DownloadService : Service() {
                 val entry = runCatching { HistoryStore.find(this, source.absolutePath) }.getOrNull()
                 val link = entry?.optString("url")?.takeIf { SmallCopy.canRedownload(it) }
                 val fetched = if (plan.reencode && link != null) {
-                    redownloadSmall(task, link, entry?.let(HistoryJson::clipOf), probe.durationMs, part)
+                    redownloadSmall(task, link, entry?.let(HistoryJson::clipOf), probe.durationMs, probe.shortSide, part)
                 } else null
                 if (!plan.reencode) {
                     how = "original"
@@ -647,7 +647,7 @@ class DownloadService : Service() {
      * a label for the timing log; null after cleaning up on any failure (the caller then
      * re-encodes). Throws [SmallCopyMaker.CancelledException] on cancel.
      */
-    private fun redownloadSmall(task: Task, url: String, clip: ClipRange?, sourceMs: Long, part: File): String? {
+    private fun redownloadSmall(task: Task, url: String, clip: ClipRange?, sourceMs: Long, sourceSide: Int, part: File): String? {
         val dir = File(Storage.downloadsDir(this), "small-${task.id}")
         val meta = File(Storage.metaDir(this), task.id)
         val t = Timing.now()
@@ -659,8 +659,8 @@ class DownloadService : Service() {
             task.eta = -1
             emit(task, force = true)
             updateNotification(force = true)
-            val (file, label) = if (TikTok.isTikTok(url)) smallFromTikTok(task, url, clip, sourceMs, dir)
-            else smallFromYtdlp(task, url, clip, sourceMs, dir, meta)
+            val (file, label) = if (TikTok.isTikTok(url)) smallFromTikTok(task, url, clip, sourceMs, sourceSide, dir)
+            else smallFromYtdlp(task, url, clip, sourceMs, sourceSide, dir, meta)
             if (task.cancelled) throw SmallCopyMaker.CancelledException()
             part.delete()
             if (!file.renameTo(part)) {
@@ -695,7 +695,7 @@ class DownloadService : Service() {
     }
 
     private fun smallFromYtdlp(
-        task: Task, url: String, clip: ClipRange?, sourceMs: Long, dir: File, meta: File,
+        task: Task, url: String, clip: ClipRange?, sourceMs: Long, sourceSide: Int, dir: File, meta: File,
     ): Pair<File, String> {
         Ytdl.ensureInit(this)
         if (task.cancelled) throw SmallCopyMaker.CancelledException()
@@ -706,9 +706,9 @@ class DownloadService : Service() {
         val whole = if (duration > 0) duration else sourceMs / 1000.0
         val seconds = clip?.let { it.durationMs / 1000.0 } ?: whole
         val hlsPick = if (clip != null && HlsSection.hasHls(json)) {
-            SmallCopy.pickFormats(formats, seconds, whole, task.exportTarget, hlsOnly = true)
+            SmallCopy.pickFormats(formats, seconds, whole, task.exportTarget, hlsOnly = true, maxShortSide = sourceSide)
         } else null
-        val pick = hlsPick ?: SmallCopy.pickFormats(formats, seconds, whole, task.exportTarget, hlsOnly = false)
+        val pick = hlsPick ?: SmallCopy.pickFormats(formats, seconds, whole, task.exportTarget, hlsOnly = false, maxShortSide = sourceSide)
             ?: throw Hls.Unsupported("no H.264/AAC version")
         announceSmall(task, pick.fits, pick.estimatedBytes)
         val label = "formats=${pick.formatIds.replace(Regex("[^\\w+.-]"), "")} short=${pick.shortSide}"
@@ -766,7 +766,7 @@ class DownloadService : Service() {
         return cut to "$label ytdlp-section"
     }
 
-    private fun smallFromTikTok(task: Task, url: String, clip: ClipRange?, sourceMs: Long, dir: File): Pair<File, String> {
+    private fun smallFromTikTok(task: Task, url: String, clip: ClipRange?, sourceMs: Long, sourceSide: Int, dir: File): Pair<File, String> {
         if (!WorkerClient.enabled) throw IOException("Worker off")
         val track: (okhttp3.Call?) -> Unit = { c ->
             if (c != null) {
@@ -778,7 +778,7 @@ class DownloadService : Service() {
         if (video.isPhotoPost) throw IOException("photo post")
         val whole = video.durationSec?.takeIf { it > 0 }?.toDouble() ?: (sourceMs / 1000.0)
         val seconds = clip?.let { it.durationMs / 1000.0 } ?: whole
-        val (f, fits) = SmallCopy.pickTikTok(video.formats, seconds, whole, task.exportTarget)
+        val (f, fits) = SmallCopy.pickTikTok(video.formats, seconds, whole, task.exportTarget, sourceSide)
             ?: throw IOException("no MP4 with sound")
         val ratio = if (whole > 0) (seconds / whole).coerceAtMost(1.0) else 1.0
         announceSmall(task, fits, (f.size * ratio).toLong())
