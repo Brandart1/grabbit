@@ -10,12 +10,18 @@ import 'package:grabbit/update_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'fakes.dart';
+import 'helpers.dart';
 
 void main() {
   Future<FakeDownloader> pumpApp(WidgetTester tester, Map<String, Object> prefs) async {
     SharedPreferences.setMockInitialValues(prefs);
     final d = FakeDownloader();
-    final state = AppState(d, Store(await SharedPreferences.getInstance()));
+    final state = AppState(
+      d,
+      Store(await SharedPreferences.getInstance()),
+      info: FakeInfoSource(),
+      previews: FakeFramePreview.new,
+    );
     await tester.pumpWidget(GrabbitApp(state: state, updates: const UpdateService.disabled()));
     await tester.pumpAndSettle();
     return d;
@@ -31,8 +37,7 @@ void main() {
     expect(find.text('720p'), findsNothing, reason: 'no quality for audio');
 
     await tester.enterText(find.byType(TextField), 'look https://youtu.be/abc123');
-    await tester.tap(find.widgetWithText(FilledButton, 'Grab'));
-    await tester.pump();
+    await tapGrab(tester);
     expect(d.lastStart, {'url': 'https://youtu.be/abc123', 'format': 'mp3', 'quality': 'best', 'keepCopy': false});
   });
 
@@ -41,8 +46,7 @@ void main() {
     await tester.tap(find.text('720p'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'https://www.tiktok.com/@a/video/1');
-    await tester.tap(find.widgetWithText(FilledButton, 'Grab'));
-    await tester.pump();
+    await tapGrab(tester);
     expect(d.lastStart?['format'], 'mp4');
     expect(d.lastStart?['quality'], '720');
   });
@@ -54,8 +58,7 @@ void main() {
     await tester.tap(find.text('Max (any codec)'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'https://youtu.be/abc123');
-    await tester.tap(find.widgetWithText(FilledButton, 'Grab'));
-    await tester.pump();
+    await tapGrab(tester);
     expect(d.lastStart, {'url': 'https://youtu.be/abc123', 'format': 'mp4', 'quality': 'max', 'keepCopy': false});
   });
 
@@ -81,8 +84,7 @@ void main() {
   testWidgets('a finished grab is in History once, as written by the native side', (tester) async {
     final d = await pumpApp(tester, {});
     await tester.enterText(find.byType(TextField), 'https://youtu.be/abc123');
-    await tester.tap(find.widgetWithText(FilledButton, 'Grab'));
-    await tester.pump();
+    await tapGrab(tester);
 
     // The service writes the entry, then reports "done".
     d.history = historyJson('/d/f.mp4');
@@ -125,8 +127,7 @@ void main() {
   testWidgets('the result card says when the gallery copy failed', (tester) async {
     final d = await pumpApp(tester, {'flutter.keepCopy': true});
     await tester.enterText(find.byType(TextField), 'https://youtu.be/abc123');
-    await tester.tap(find.widgetWithText(FilledButton, 'Grab'));
-    await tester.pump();
+    await tapGrab(tester);
     expect(d.lastStart?['keepCopy'], isTrue);
     d.controller.add(const DownloadEvent(
       taskId: 't1',

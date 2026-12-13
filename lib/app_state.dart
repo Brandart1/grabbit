@@ -3,12 +3,21 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import 'downloader.dart';
+import 'frame_preview.dart';
 import 'models.dart';
 import 'store.dart';
+import 'video_info.dart';
 
 /// Settings + history shared by the full-app screens.
 class AppState extends ChangeNotifier {
-  AppState(this.downloader, this.store) : settings = store.loadSettings() {
+  AppState(
+    this.downloader,
+    this.store, {
+    VideoInfoSource? info,
+    FramePreviewFactory? previews,
+  })  : info = info ?? const ChannelVideoInfoSource(),
+        previews = previews ?? VideoPlayerFramePreview.new,
+        settings = store.loadSettings() {
     reloadHistory();
     // Any finished download (from here or from the share pop-up) is in the
     // history by the time its "done" event arrives.
@@ -19,6 +28,10 @@ class AppState extends ChangeNotifier {
 
   final Downloader downloader;
   final Store store;
+
+  /// Title/duration/preview of a link before grabbing it (Grab page only).
+  final VideoInfoSource info;
+  final FramePreviewFactory previews;
   AppSettings settings;
   List<HistoryEntry> history = const [];
   StreamSubscription<DownloadEvent>? _sub;

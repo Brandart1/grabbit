@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'logo.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -5,12 +7,18 @@ import 'package:url_launcher/url_launcher.dart';
 import 'app_state.dart';
 import 'app_update.dart';
 import 'build_channel.dart';
+import 'clip.dart';
+import 'clip_picker.dart';
 import 'download_flow.dart';
 import 'downloader.dart';
 import 'models.dart';
 import 'theme.dart';
 import 'update_check.dart';
 import 'update_service.dart';
+import 'video_info.dart';
+
+/// Wait this long after the link field changes before asking for video info.
+const infoDebounce = Duration(milliseconds: 600);
 
 class GrabbitApp extends StatefulWidget {
   const GrabbitApp({super.key, required this.state, required this.updates});
@@ -122,6 +130,64 @@ class _GrabPageState extends State<GrabPage> {
   VideoFormat? _format;
   Quality? _quality;
 
+  // Video info of the link in the field (for the section picker).
+  String? _infoUrl;
+  VideoInfo? _info;
+  bool _infoLoading = false;
+  bool _infoFailed = false;
+  Timer? _infoTimer;
+
+  // Full video (false) or a section (true), and the chosen section.
+  bool _section = false;
+  ClipRange? _range;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_onLinkChanged);
+  }
+
+  bool get _canSection => _info?.canSection == true && _info!.url == _infoUrl;
+
+  void _onLinkChanged() {
+    final url = extractUrl(_controller.text);
+    if (url == _infoUrl) return;
+    _infoTimer?.cancel();
+    setState(() {
+      _infoUrl = url;
+      _info = null;
+      _infoFailed = false;
+      _infoLoading = url != null;
+      _section = false;
+      _range = null;
+    });
+    if (url != null) _infoTimer = Timer(infoDebounce, () => _loadInfo(url));
+  }
+
+  Future<void> _loadInfo(String url) async {
+    try {
+      final info = await widget.state.info.getInfo(url);
+      if (!mounted || url != _infoUrl) return;
+      setState(() {
+        _info = info;
+        _infoLoading = false;
+      });
+    } on VideoInfoException catch (e) {
+      // "cancelled": a newer link replaced this one; its own call reports.
+      if (!mounted || url != _infoUrl || e.code == 'cancelled') return;
+      setState(() {
+        _infoLoading = false;
+        _infoFailed = true;
+      });
+    } catch (_) {
+      if (!mounted || url != _infoUrl) return;
+      setState(() {
+        _infoLoading = false;
+        _infoFailed = true;
+      });
+    }
+  }
+
   AppSettings get _choice => widget.state.settings.copyWith(
         format: _format ?? widget.state.settings.format,
         quality: _quality ?? widget.state.settings.quality,
@@ -129,6 +195,7 @@ class _GrabPageState extends State<GrabPage> {
 
   @override
   void dispose() {
+    _infoTimer?.cancel();
     _controller.dispose();
     _flow.dispose();
     super.dispose();
@@ -145,7 +212,8 @@ class _GrabPageState extends State<GrabPage> {
       _expanded = false;
     });
     FocusManager.instance.primaryFocus?.unfocus();
-    await _flow.start(url, _choice);
+    final clip = _section && _canSection && url == _info!.url ? _range : null;
+    await _flow.start(url, _choice, clip: clip);
     widget.state.reloadHistory();
   }
 
@@ -173,8 +241,14 @@ class _GrabPageState extends State<GrabPage> {
             ),
             onSubmitted: (_) => _grab(),
           ),
+          if (_infoUrl != null) ...[
+            const SizedBox(height: 12),
+            _infoCard(context),
+          ],
           const SizedBox(height: 16),
           _formatPicker(context),
+          const SizedBox(height: 16),
+          _partPicker(context),
           const SizedBox(height: 16),
           FilledButton.icon(
             onPressed: _flow.isRunning ? null : _grab,
@@ -230,6 +304,110 @@ class _GrabPageState extends State<GrabPage> {
     ]);
   }
 
+  Widget _infoCard(BuildContext context) {
+    final t = Theme.of(context);
+    if (_infoLoading) {
+      return const Row(key: Key('grab-info-loading'), children: [
+        SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+        SizedBox(width: 12),
+        Text('Loading video details…'),
+      ]);
+    }
+    if (_infoFailed || _info == null) {
+      return Text(
+        "Couldn't load the video details. You can still grab the full video.",
+        key: const Key('grab-info-failed'),
+        style: t.textTheme.bodySmall,
+      );
+    }
+    final info = _info!;
+    final thumb = info.thumbnailUrl;
+    final length = info.isLive
+        ? 'Live'
+        : info.durationMs == null
+            ? 'Length unknown'
+            : formatClock(info.durationMs!);
+    return Row(key: const Key('grab-info'), children: [
+      ClipRRect(
+        borderRadius: BorderRadius.circular(6),
+        child: SizedBox(
+          width: 96,
+          height: 54,
+          child: ColoredBox(
+            color: t.colorScheme.surfaceContainerHighest,
+            child: thumb == null
+                ? const Icon(Icons.movie)
+                : Image.network(thumb, fit: BoxFit.cover, errorBuilder: (_, _, _) => const Icon(Icons.movie)),
+          ),
+        ),
+      ),
+      const SizedBox(width: 12),
+      Expanded(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(info.title ?? hostOf(info.url), maxLines: 2, overflow: TextOverflow.ellipsis),
+          Text(length, style: t.textTheme.bodySmall),
+        ]),
+      ),
+    ]);
+  }
+
+  Widget _partPicker(BuildContext context) {
+    final t = Theme.of(context);
+    final busy = _flow.isRunning;
+    final can = _canSection;
+    final section = _section && can;
+    String? note;
+    if (_infoUrl == null) {
+      note = 'Paste a link to cut a section.';
+    } else if (_infoLoading) {
+      note = 'Section is available once the video details are loaded.';
+    } else if (_infoFailed) {
+      note = 'Section needs the video details.';
+    } else if (!can) {
+      note = _info?.noSectionReason;
+    } else if (section && _choice.format == VideoFormat.webm) {
+      note = "WebM sections are saved as MP4: the phone can't write WebM when cutting.";
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text('What to grab', style: t.textTheme.labelLarge),
+      const SizedBox(height: 8),
+      SegmentedButton<bool>(
+        key: const Key('grab-part'),
+        showSelectedIcon: false,
+        segments: [
+          const ButtonSegment(value: false, icon: Icon(Icons.movie_outlined), label: Text('Full video')),
+          ButtonSegment(
+            value: true,
+            icon: const Icon(Icons.content_cut),
+            label: const Text('Section'),
+            enabled: can,
+          ),
+        ],
+        selected: {section},
+        onSelectionChanged: busy
+            ? null
+            : (s) => setState(() {
+                  _section = s.first;
+                  if (_section) _range ??= ClipRange(0, _info!.durationMs!);
+                }),
+      ),
+      if (note != null) ...[
+        const SizedBox(height: 4),
+        Text(note, key: const Key('grab-part-note'), style: t.textTheme.bodySmall),
+      ],
+      if (section) ...[
+        const SizedBox(height: 12),
+        ClipPicker(
+          info: _info!,
+          value: _range!,
+          previews: widget.state.previews,
+          enabled: !busy,
+          onChanged: (r) => setState(() => _range = r),
+        ),
+      ],
+    ]);
+  }
+
   Widget _status(BuildContext context) {
     final t = Theme.of(context);
     switch (_flow.phase) {
@@ -239,7 +417,8 @@ class _GrabPageState extends State<GrabPage> {
           style: t.textTheme.bodyMedium,
         );
       case FlowPhase.running:
-        final indeterminate = _flow.progress < 0 || _flow.state != DownloadState.running;
+        final determinate = _flow.state == DownloadState.running || _flow.state == DownloadState.clipping;
+        final indeterminate = _flow.progress < 0 || !determinate;
         return Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -269,6 +448,8 @@ class _GrabPageState extends State<GrabPage> {
               ]),
               const SizedBox(height: 8),
               Text(r.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+              if (r.clip != null)
+                Text('Section ${r.clip!.label}', style: t.textTheme.bodySmall),
               if (_flow.copyFailed) ...[
                 const SizedBox(height: 8),
                 Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -381,6 +562,7 @@ class _HistoryPageState extends State<HistoryPage> {
                 title: Text(e.title, maxLines: 2, overflow: TextOverflow.ellipsis),
                 subtitle: Text(
                   '${e.host} · ${MaterialLocalizations.of(context).formatMediumDate(e.date)} · $fmt'
+                  '${e.clip == null ? '' : ' · Section ${e.clip!.label}'}'
                   '${ok ? '' : '\nFile no longer on this device'}',
                 ),
                 isThreeLine: !ok,

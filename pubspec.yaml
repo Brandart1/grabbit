@@ -41,6 +41,7 @@ dependencies:
   ota_update: ^7.1.0
   package_info_plus: ^10.2.2
   path_provider: ^2.1.6
+  video_player: ^2.14.1
 
 dev_dependencies:
   flutter_test:

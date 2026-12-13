@@ -1,7 +1,11 @@
 import 'dart:async';
 
+import 'package:flutter/widgets.dart';
+import 'package:grabbit/clip.dart';
 import 'package:grabbit/downloader.dart';
+import 'package:grabbit/frame_preview.dart';
 import 'package:grabbit/models.dart';
+import 'package:grabbit/video_info.dart';
 
 class FakeDownloader implements Downloader {
   final controller = StreamController<DownloadEvent>.broadcast();
@@ -23,9 +27,22 @@ class FakeDownloader implements Downloader {
   @override
   set onShareChanged(void Function()? callback) => shareChanged = callback;
   @override
-  Future<String> startDownload({required String url, required String format, required String quality, required bool keepCopy}) async {
+  Future<String> startDownload({
+    required String url,
+    required String format,
+    required String quality,
+    required bool keepCopy,
+    ClipRange? clip,
+  }) async {
     calls.add('start');
-    lastStart = {'url': url, 'format': format, 'quality': quality, 'keepCopy': keepCopy};
+    lastStart = {
+      'url': url,
+      'format': format,
+      'quality': quality,
+      'keepCopy': keepCopy,
+      if (clip != null) 'clipStartMs': clip.startMs,
+      if (clip != null) 'clipEndMs': clip.endMs,
+    };
     return 't1';
   }
 
@@ -71,4 +88,49 @@ class FakeDownloader implements Downloader {
   Future<List<String>> getSupportedAbis() async => ['arm64-v8a'];
   @override
   Future<void> finish() async => calls.add('finish');
+}
+
+/// Answers getInfo from [infos]; a missing URL fails like an unknown error.
+class FakeInfoSource implements VideoInfoSource {
+  final infos = <String, VideoInfo>{};
+  final asked = <String>[];
+
+  /// When set, getInfo waits for it (to test the loading state).
+  Completer<void>? gate;
+
+  @override
+  Future<VideoInfo> getInfo(String url) async {
+    asked.add(url);
+    await gate?.future;
+    final info = infos[url];
+    if (info == null) throw const VideoInfoException('unknown', 'no info');
+    return info;
+  }
+}
+
+/// Records seeks instead of decoding video.
+class FakeFramePreview extends FramePreview {
+  FakeFramePreview(this.info, {this.works = true});
+  final VideoInfo info;
+  final bool works;
+  final seeks = <Duration>[];
+  bool disposed = false;
+
+  @override
+  bool get ready => works;
+  @override
+  bool get failed => !works;
+
+  @override
+  Future<void> seek(Duration position) async => seeks.add(position);
+
+  @override
+  Widget build(BuildContext context) =>
+      Text('frame ${seeks.isEmpty ? '-' : seeks.last.inMilliseconds}', key: const Key('fake-frame'));
+
+  @override
+  void dispose() {
+    disposed = true;
+    super.dispose();
+  }
 }

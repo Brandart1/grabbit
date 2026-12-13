@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'clip.dart';
+
 /// First http(s) URL in [text], with trailing punctuation removed.
 /// Share text from TikTok/Instagram/YouTube often has words around the link.
 ///
@@ -81,6 +83,7 @@ class HistoryEntry {
     required this.mimeType,
     required this.format,
     required this.date,
+    this.clip,
   });
 
   final String title;
@@ -89,6 +92,9 @@ class HistoryEntry {
   final String mimeType;
   final String format; // wire value
   final DateTime date;
+
+  /// The section this file holds; null for the full video.
+  final ClipRange? clip;
 
   String get host => hostOf(url);
 
@@ -99,6 +105,8 @@ class HistoryEntry {
         'mimeType': mimeType,
         'format': format,
         'date': date.toIso8601String(),
+        if (clip != null) 'clipStartMs': clip!.startMs,
+        if (clip != null) 'clipEndMs': clip!.endMs,
       };
 
   factory HistoryEntry.fromJson(Map<String, dynamic> j) => HistoryEntry(
@@ -109,7 +117,11 @@ class HistoryEntry {
         format: (j['format'] as String?) ?? 'mp4',
         date: DateTime.tryParse((j['date'] as String?) ?? '') ??
             DateTime.fromMillisecondsSinceEpoch(0),
+        clip: _clipOf(j['clipStartMs'], j['clipEndMs']),
       );
+
+  static ClipRange? _clipOf(Object? start, Object? end) =>
+      start is num && end is num ? ClipRange(start.toInt(), end.toInt()) : null;
 
   static String encodeList(List<HistoryEntry> list) =>
       jsonEncode(list.map((e) => e.toJson()).toList());
@@ -140,6 +152,7 @@ String friendlyError(String? code) => switch (code) {
       'storage' => 'Your phone is out of storage space.',
       'unsupported' => "Grabbit doesn't know how to download from this link.",
       'network' => 'No connection. Check your internet and try again.',
+      'clip_failed' => "The video was downloaded, but this phone couldn't cut the section.",
       'login_required' =>
         'This video needs you to be logged in, which Grabbit cannot do yet.',
       _ => 'Something went wrong while grabbing this video.',

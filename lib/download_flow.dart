@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import 'clip.dart';
 import 'downloader.dart';
 import 'models.dart';
 
@@ -40,6 +41,7 @@ class DownloadFlow extends ChangeNotifier {
   final List<DownloadEvent> _early = [];
   Completer<HistoryEntry?>? _done;
   String _format = '';
+  ClipRange? _clip;
 
   bool get isRunning => phase == FlowPhase.running;
 
@@ -75,10 +77,13 @@ class DownloadFlow extends ChangeNotifier {
       .then<void>((_) {}, onError: (Object _) {}));
 
   /// Starts the download; completes when it ends. Returns the history entry on
-  /// success, null otherwise (check [phase]).
-  Future<HistoryEntry?> start(String url, AppSettings settings) async {
+  /// success, null otherwise (check [phase]). [clip]: keep only that section.
+  Future<HistoryEntry?> start(String url, AppSettings settings, {ClipRange? clip}) async {
     prepare(url);
-    _format = settings.wireFormat;
+    _format = clip != null && settings.format == VideoFormat.webm
+        ? VideoFormat.mp4.wire // sections are written as MP4
+        : settings.wireFormat;
+    _clip = clip;
     final done = _done!;
     try {
       _askForNotifications();
@@ -87,6 +92,7 @@ class DownloadFlow extends ChangeNotifier {
         format: settings.wireFormat,
         quality: settings.wireQuality,
         keepCopy: settings.keepCopy,
+        clip: clip,
       );
       // Unless a newer prepare() took the flow over meanwhile.
       if (_done == done) {
@@ -113,6 +119,7 @@ class DownloadFlow extends ChangeNotifier {
     if (!isRunning || _taskId != null) prepare(url);
     this.url = url;
     _format = '';
+    _clip = null;
     final done = _done!;
     _taskId = taskId;
     _askForNotifications();
@@ -171,6 +178,7 @@ class DownloadFlow extends ChangeNotifier {
           mimeType: e.mimeType ?? 'video/mp4',
           format: _format,
           date: DateTime.now(),
+          clip: _clip,
         );
         copyFailed = e.copyError != null;
         notified = e.notified;
@@ -212,6 +220,8 @@ class DownloadFlow extends ChangeNotifier {
         return 'Getting video info…';
       case DownloadState.processing:
         return 'Processing…';
+      case DownloadState.clipping:
+        return progress > 0 ? 'Cutting the section ${progress.round()}%' : 'Cutting the section…';
       case DownloadState.done:
         return 'Done';
       case DownloadState.running:

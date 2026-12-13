@@ -2,12 +2,17 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
+import 'clip.dart';
+
 /// Download lifecycle states, as sent by the native side.
 enum DownloadState {
   queued,
   fetching,
   running,
   processing,
+
+  /// Cutting the chosen section out of the downloaded file (progress 0..100).
+  clipping,
   done,
   error,
   cancelled;
@@ -109,11 +114,14 @@ abstract class Downloader {
 
   /// Called when a new link was shared into the pop-up that is already open.
   set onShareChanged(void Function()? callback);
+
+  /// [clip]: keep only this section (the Grab page); null = the full video.
   Future<String> startDownload({
     required String url,
     required String format,
     required String quality,
     required bool keepCopy,
+    ClipRange? clip,
   });
   Future<void> cancelDownload(String taskId);
   Future<void> shareFile(String path, String mimeType);
@@ -177,12 +185,15 @@ class ChannelDownloader implements Downloader {
     required String format,
     required String quality,
     required bool keepCopy,
+    ClipRange? clip,
   }) async {
     final id = await _method.invokeMethod<String>('startDownload', {
       'url': url,
       'format': format,
       'quality': quality,
       'keepCopy': keepCopy,
+      if (clip != null) 'clipStartMs': clip.startMs,
+      if (clip != null) 'clipEndMs': clip.endMs,
     });
     return id!;
   }
