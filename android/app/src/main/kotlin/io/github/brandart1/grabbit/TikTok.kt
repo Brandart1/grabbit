@@ -71,6 +71,17 @@ object TikTok {
         override val size: Long,
     ) : Media
 
+    /** A picture of a photo post (slideshow), JPEG from TikTok's CDN. */
+    data class Picture(
+        override val url: String,
+        override val fallbackUrls: List<String>,
+        override val headers: Map<String, String>,
+        val width: Int,
+        val height: Int,
+    ) : Media {
+        override val size: Long get() = 0
+    }
+
     data class Video(
         val id: String,
         val title: String?,
@@ -82,9 +93,16 @@ object TikTok {
         /** Files with video only (need one of [audio]); empty when [audio] is. */
         val videoOnly: List<Format> = emptyList(),
         val audio: List<Audio> = emptyList(),
+        /** A photo post (the Worker's `kind: "images"`): its pictures in order; no video then. */
+        val pictures: List<Picture> = emptyList(),
     ) {
         /** Everything with a video track. */
         val allVideo: List<Format> get() = formats + videoOnly
+
+        val isPhotoPost: Boolean get() = pictures.isNotEmpty()
+
+        /** For History and the Grab page: the caption, else "Photos by @user" for a photo post. */
+        val displayTitle: String? get() = title ?: if (isPhotoPost) uploader?.let { "Photos by @$it" } else null
     }
 
     private fun urlsOf(o: JSONObject): Triple<String, List<String>, Map<String, String>>? {
@@ -120,10 +138,34 @@ object TikTok {
             )
         }
 
-    /** The Worker's `/v1/resolve` answer (server/README.md). Throws on anything unexpected. */
+    private fun parsePictures(list: org.json.JSONArray?): List<Picture> =
+        (0 until (list?.length() ?: 0)).mapNotNull { i ->
+            val p = list!!.optJSONObject(i) ?: return@mapNotNull null
+            val (url, fallbacks, headers) = urlsOf(p) ?: return@mapNotNull null
+            Picture(url, fallbacks, headers, p.optInt("width", 0), p.optInt("height", 0))
+        }
+
+    /**
+     * The Worker's `/v1/resolve` answer (server/README.md). Throws on anything unexpected.
+     * A photo post (`kind: "images"`, only sent because [WorkerClient] asks with `images=1`)
+     * has [Video.pictures] and no formats.
+     */
     fun parse(json: String): Video {
         val o = JSONObject(json)
         require(o.optString("platform") == "tiktok") { "not a TikTok answer" }
+        if (o.optString("kind") == "images") {
+            val pictures = parsePictures(o.optJSONArray("images"))
+            require(pictures.isNotEmpty()) { "no pictures" }
+            return Video(
+                id = o.getString("id"),
+                title = stringOrNull(o, "title"),
+                durationSec = null,
+                thumbnail = o.optString("thumbnail").takeIf { it.startsWith("https://") },
+                uploader = stringOrNull(o, "uploader"),
+                formats = emptyList(),
+                pictures = pictures,
+            )
+        }
         val formats = parseFormats(o.getJSONArray("formats"), hasAudio = true)
         val audioList = o.optJSONArray("audio")
         val audio = (0 until (audioList?.length() ?: 0)).mapNotNull { i ->
@@ -243,8 +285,31 @@ object TikTok {
         return (if (ascii.isEmpty()) safeId else "${ascii}_$safeId") + ".$ext"
     }
 
+    /**
+     * File name of picture [index] (0-based) of [count] of a photo post: like [fileName] plus
+     * `_<n>` (from 1, zero-padded to the width of [count] so the files sort in order).
+     */
+    fun pictureFileName(title: String?, id: String, index: Int, count: Int, ext: String): String {
+        val n = (index + 1).toString().padStart(count.toString().length, '0')
+        return fileName(title, id, ext).removeSuffix(".$ext") + "_$n.$ext"
+    }
+
     /** The `getInfo` map (docs/channel-contract.md) for the Grab page. */
     fun infoMap(v: Video): Map<String, Any?> {
+        if (v.isPhotoPost) {
+            return mapOf(
+                "title" to v.displayTitle,
+                "durationMs" to null,
+                "thumbnailUrl" to (v.thumbnail ?: v.pictures.first().url),
+                "previewUrl" to null,
+                "previewHeaders" to emptyMap<String, String>(),
+                "previewIsHls" to false,
+                "isLive" to false,
+                "sizes" to emptyMap<String, Long>(),
+                "imageCount" to v.pictures.size,
+                "videoCount" to 0,
+            )
+        }
         // A small H.264 stream is quickest to open for the preview frame; it needs no sound.
         val preview = v.allVideo.filter { it.isH264 }.ifEmpty { v.allVideo }.sortedWith(smallFirst).first()
         return mapOf(

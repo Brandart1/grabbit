@@ -263,4 +263,54 @@ class TikTokTest {
         assertEquals(false, m["previewIsHls"])
         assertEquals(false, m["isLive"])
     }
+
+    // Same shape as server/test/fixtures/photo.html through the Worker (made-up data).
+    private val photoAnswer = """
+        {"platform":"tiktok","kind":"images","id":"7000000000000000002","title":null,"duration":16,
+         "thumbnail":"https://p16-sign.tiktokcdn-eu.com/cover.jpeg","uploader":"someone",
+         "formats":[],"videoOnly":[],"audio":[],
+         "images":[
+          {"url":"https://p16-sign.tiktokcdn-eu.com/a.jpeg","fallbackUrls":["https://p19-sign.tiktokcdn-eu.com/a.jpeg","http://x/a"],
+           "headers":{"User-Agent":"UA","Referer":"https://www.tiktok.com/"},"width":1290,"height":824},
+          {"url":"http://insecure.example/b.jpeg","headers":{}},
+          {"url":"https://p16-sign.tiktokcdn-eu.com/c.jpeg","fallbackUrls":[],"headers":{},"width":1440,"height":2470}
+         ],
+         "music":{"url":"https://v45.tiktokcdn-eu.com/m","headers":{},"duration":16,"title":"original sound","ext":"mp3"}}
+    """.trimIndent()
+
+    @Test
+    fun parsesPhotoPosts() {
+        val v = TikTok.parse(photoAnswer)
+        assertTrue(v.isPhotoPost)
+        assertEquals(listOf("https://p16-sign.tiktokcdn-eu.com/a.jpeg", "https://p16-sign.tiktokcdn-eu.com/c.jpeg"),
+            v.pictures.map { it.url })
+        assertEquals(listOf("https://p19-sign.tiktokcdn-eu.com/a.jpeg"), v.pictures[0].fallbackUrls)
+        assertEquals("UA", v.pictures[0].headers["User-Agent"])
+        assertEquals(1440, v.pictures[1].width)
+        assertTrue(v.allVideo.isEmpty())
+        assertNull(TikTok.choose(v, "mp4", "best"))
+        assertEquals("Photos by @someone", v.displayTitle)
+        val info = TikTok.infoMap(v)
+        assertEquals(2, info["imageCount"])
+        assertEquals(0, info["videoCount"])
+        assertNull(info["previewUrl"])
+        assertNull(info["durationMs"])
+        assertEquals("Photos by @someone", info["title"])
+        assertEquals("https://p16-sign.tiktokcdn-eu.com/cover.jpeg", info["thumbnailUrl"])
+        // A photo post without usable pictures is an error (→ yt-dlp).
+        assertThrows(Exception::class.java) {
+            TikTok.parse("""{"platform":"tiktok","kind":"images","id":"1","formats":[],"images":[{"url":"http://x"}]}""")
+        }
+        // A video answer with the new kind field still parses as before.
+        assertFalse(TikTok.parse(photoAnswer.replace("\"kind\":\"images\"", "\"kind\":\"video\"")
+            .replace("\"formats\":[]", "\"formats\":[{\"url\":\"https://v16.tiktok.com/v\",\"codec\":\"h264\",\"width\":720,\"height\":1280}]"))
+            .isPhotoPost)
+    }
+
+    @Test
+    fun pictureFileNames() {
+        assertEquals("Cafe_7000000000000000002_1.jpg", TikTok.pictureFileName("Café", "7000000000000000002", 0, 3, "jpg"))
+        assertEquals("123_07.webp", TikTok.pictureFileName(null, "123", 6, 16, "webp"))
+        assertEquals("someone_123_16.png", TikTok.pictureFileName("someone", "123", 15, 16, "png"))
+    }
 }

@@ -39,7 +39,9 @@ object WorkerClient {
     /** Blocking. [onCall] gets the running call so a cancel can abort it. */
     fun resolve(url: String, onCall: (Call?) -> Unit = {}): TikTok.Video {
         val endpoint = "$baseUrl/v1/resolve".toHttpUrlOrNull()?.newBuilder()
-            ?.addQueryParameter("url", url)?.build()
+            ?.addQueryParameter("url", url)
+            // This app saves photo posts; without it the Worker calls them unsupported.
+            ?.addQueryParameter("images", "1")?.build()
             ?: throw WorkerException("bad Worker URL")
         val call = apiClient.newCall(
             Request.Builder().url(endpoint)
@@ -94,7 +96,7 @@ object WorkerClient {
     }
 
     /** Blocking. One file, trying its fallback URLs in turn. */
-    private fun download(
+    fun download(
         media: TikTok.Media,
         dest: File,
         calls: MutableSet<Call>,

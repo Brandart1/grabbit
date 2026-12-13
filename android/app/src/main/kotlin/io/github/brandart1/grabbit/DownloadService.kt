@@ -308,20 +308,24 @@ class DownloadService : Service() {
             if (postFiles != null) task.path = "instagram"
 
             // TikTok: our Worker + a direct download, much faster than starting yt-dlp.
-            // Any failure there falls back to yt-dlp below.
-            val viaWorker = if (postFiles == null && WorkerClient.enabled && TikTok.isTikTok(task.url) &&
-                TikTok.handles(task.format)
+            // Photo posts come as pictures (any format). Asked for every full grab (so a
+            // photo post is found whatever the format) and for mp4/m4a sections; any
+            // failure on the video path falls back to yt-dlp below.
+            val worker = if (postFiles == null && WorkerClient.enabled && TikTok.isTikTok(task.url) &&
+                (TikTok.handles(task.format) || task.clip == null)
             ) downloadViaWorker(task, dir) else null
-            if (viaWorker != null) task.path = "worker"
+            if (worker != null) task.path = if (worker.pictures) "worker-pictures" else "worker"
+            val pictureFiles = postFiles ?: worker?.files?.takeIf { worker.pictures }
+            val viaWorker = worker?.files?.takeIf { !worker.pictures }?.single()
             if (task.cancelled) throw YoutubeDL.CanceledException()
             // A section from yt-dlp: only that part is downloaded when possible; its
             // range then starts near 0 in the file. TikTok files are small and complete.
             var cut = task.clip
-            val section = if (viaWorker == null && postFiles == null) {
+            val section = if (viaWorker == null && pictureFiles == null) {
                 task.clip?.let { downloadSection(task, dir, titleFile, pathFile, it) }
             } else null
             if (section != null) cut = section.second
-            val files: List<File> = postFiles ?: kotlin.run {
+            val files: List<File> = pictureFiles ?: kotlin.run {
                 var file: File = viaWorker ?: section?.first ?: ytdlpAfterInstagram(task) {
                     downloadWithYtdlp(task, dir, titleFile, pathFile)
                 }
@@ -362,13 +366,13 @@ class DownloadService : Service() {
                 HistoryStore.add(
                     this, task.title ?: Urls.host(task.url), task.url, files[0].absolutePath, mime,
                     when {
-                        postFiles != null -> task.imageFormat
+                        pictureFiles != null -> task.imageFormat
                         task.clip != null -> Clips.outputFormat(task.format)
                         else -> task.format
                     },
                     task.clip,
-                    files = if (postFiles != null) files.map { it.absolutePath }.zip(mimes) else null,
-                    thumbnail = if (postFiles != null) files.zip(mimes)
+                    files = if (pictureFiles != null) files.map { it.absolutePath }.zip(mimes) else null,
+                    thumbnail = if (pictureFiles != null) files.zip(mimes)
                         .firstOrNull { it.second.startsWith("image/") }?.first?.absolutePath else null,
                 )
             }.onFailure { Log.e(TAG, "history write failed", it) }
@@ -678,25 +682,108 @@ class DownloadService : Service() {
         }
     }
 
+    /** What the TikTok path delivered: [files], and whether they are a photo post's pictures. */
+    private class WorkerResult(val files: List<File>, val pictures: Boolean)
+
     /**
      * The TikTok path: the `grabbit-api` Worker resolves the link, the files come
-     * straight from TikTok's CDN. A video-only gear and its sound are downloaded in
-     * parallel and muxed ([Muxer]); M4A from a separate sound file is remuxed. Returns
-     * null on any failure (after cleaning up), so the caller uses yt-dlp instead; throws
-     * only when the task was cancelled.
+     * straight from TikTok's CDN. A photo post → its pictures ([downloadTikTokPictures],
+     * any format; a failure there is reported, yt-dlp can't save pictures). A video →
+     * [downloadTikTokVideo] for mp4/m4a. Null when the Worker failed, or the video needs
+     * yt-dlp (webm/mp3, or any failure on the video path), so the caller uses yt-dlp.
      */
-    private fun downloadViaWorker(task: Task, dir: File): File? {
-        try {
-            val track: (okhttp3.Call?) -> Unit = { c ->
-                if (c != null) {
-                    task.calls.add(c)
-                    if (task.cancelled) c.cancel()
-                } else {
-                    task.calls.clear()
-                }
+    private fun downloadViaWorker(task: Task, dir: File): WorkerResult? {
+        val track: (okhttp3.Call?) -> Unit = { c ->
+            if (c != null) {
+                task.calls.add(c)
+                if (task.cancelled) c.cancel()
+            } else {
+                task.calls.clear()
             }
-            val video = WorkerClient.resolve(task.url, track)
-            if (task.cancelled) throw YoutubeDL.CanceledException()
+        }
+        val video = try {
+            WorkerClient.resolve(task.url, track)
+        } catch (e: Throwable) {
+            if (task.cancelled || e is InterruptedException) throw YoutubeDL.CanceledException()
+            Log.w(TAG, "TikTok Worker failed, using yt-dlp: ${e.javaClass.simpleName}")
+            return null
+        } finally {
+            task.calls.clear()
+        }
+        if (task.cancelled) throw YoutubeDL.CanceledException()
+        if (video.isPhotoPost) return WorkerResult(downloadTikTokPictures(task, dir, video), pictures = true)
+        if (!TikTok.handles(task.format)) return null
+        return downloadTikTokVideo(task, dir, video)?.let { WorkerResult(listOf(it), pictures = false) }
+    }
+
+    /** A photo post's pictures, in order, in the task's image format (like an Instagram post's). */
+    private fun downloadTikTokPictures(task: Task, dir: File, video: TikTok.Video): List<File> {
+        task.title = video.displayTitle
+        val t = Timing.now()
+        val n = video.pictures.size
+        val ext = ImageFiles.extension(task.imageFormat)
+        val files = downloadPostItems(
+            task, n,
+            dest = { i -> File(dir, TikTok.pictureFileName(video.title ?: video.uploader, video.id, i, n, ext)) },
+            isVideo = { false },
+        ) { i, raw, onBytes ->
+            WorkerClient.download(video.pictures[i], raw, task.calls, { task.cancelled }, onBytes)
+        }
+        Timing.log("tiktok-pictures", t, "items=$n format=${task.imageFormat}")
+        return files
+    }
+
+    /**
+     * Downloads the [n] items of a post into the files [dest] in order (pictures through
+     * a raw file and [ImageConverter] in the task's image format, videos as they come),
+     * with state `running` and progress = items done + the current item's bytes.
+     * [fetch] downloads item i into a file, reporting (bytes, total or 0).
+     */
+    private fun downloadPostItems(
+        task: Task,
+        n: Int,
+        dest: (Int) -> File,
+        isVideo: (Int) -> Boolean,
+        fetch: (Int, File, (Long, Long) -> Unit) -> Unit,
+    ): List<File> {
+        task.state = "running"
+        task.progress = 0.0
+        task.eta = -1
+        emit(task, force = true)
+        updateNotification(force = true)
+        val files = mutableListOf<File>()
+        try {
+            for (i in 0 until n) {
+                if (task.cancelled) throw YoutubeDL.CanceledException()
+                val out = dest(i)
+                val video = isVideo(i)
+                val raw = if (video) out else File(out.parentFile, "item_${i + 1}.download")
+                fetch(i, raw) { done, total ->
+                    synchronized(task) {
+                        val part = if (total > 0) done.toDouble() / total else 0.0
+                        task.progress = (i + part.coerceIn(0.0, 1.0)) * 100.0 / n
+                        emit(task)
+                        updateNotification()
+                    }
+                }
+                if (!video) ImageConverter.save(raw, out, task.imageFormat)
+                files += out
+            }
+        } catch (e: Throwable) {
+            if (task.cancelled || e is InterruptedException) throw YoutubeDL.CanceledException()
+            throw e
+        }
+        return files
+    }
+
+    /**
+     * A TikTok video from the Worker's answer. A video-only gear and its sound are
+     * downloaded in parallel and muxed ([Muxer]); M4A from a separate sound file is
+     * remuxed. Returns null on any failure (after cleaning up), so the caller uses yt-dlp
+     * instead; throws only when the task was cancelled.
+     */
+    private fun downloadTikTokVideo(task: Task, dir: File, video: TikTok.Video): File? {
+        try {
             val choice = TikTok.choose(video, task.format, task.quality) ?: return null
             if (task.title == null) task.title = video.title
             val mp4 = File(dir, TikTok.fileName(video.title, video.id, "mp4"))
@@ -792,34 +879,16 @@ class DownloadService : Service() {
         if (!post.hasImages) return null
         task.title = post.title
         val t = Timing.now()
-        task.state = "running"
-        task.progress = 0.0
-        task.eta = -1
-        emit(task, force = true)
-        updateNotification(force = true)
         val n = post.items.size
-        val files = mutableListOf<File>()
-        try {
-            for ((i, item) in post.items.withIndex()) {
-                if (task.cancelled) throw YoutubeDL.CanceledException()
-                val video = item.type == Instagram.Type.VIDEO
-                val ext = if (video) "mp4" else ImageFiles.extension(task.imageFormat)
-                val dest = File(dir, Instagram.fileName(post, i, n, ext))
-                val raw = if (video) dest else File(dir, "item_${i + 1}.download")
-                InstagramClient.download(item.url, raw, task.calls, { task.cancelled }) { done, total ->
-                    synchronized(task) {
-                        val part = if (total > 0) done.toDouble() / total else 0.0
-                        task.progress = (i + part.coerceIn(0.0, 1.0)) * 100.0 / n
-                        emit(task)
-                        updateNotification()
-                    }
-                }
-                if (!video) ImageConverter.save(raw, dest, task.imageFormat)
-                files += dest
-            }
-        } catch (e: Throwable) {
-            if (task.cancelled || e is InterruptedException) throw YoutubeDL.CanceledException()
-            throw e
+        val isVideo = { i: Int -> post.items[i].type == Instagram.Type.VIDEO }
+        val files = downloadPostItems(
+            task, n,
+            dest = { i ->
+                File(dir, Instagram.fileName(post, i, n, if (isVideo(i)) "mp4" else ImageFiles.extension(task.imageFormat)))
+            },
+            isVideo = isVideo,
+        ) { i, raw, onBytes ->
+            InstagramClient.download(post.items[i].url, raw, task.calls, { task.cancelled }, onBytes)
         }
         Timing.log("instagram-download", t, "items=$n images=${post.imageCount} format=${task.imageFormat}")
         return files
