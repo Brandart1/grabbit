@@ -55,6 +55,8 @@ class DownloadService : Service() {
         val quality: String,
         val keepCopy: Boolean,
         owner: GrabbitActivity?,
+        /** Section to cut from the download; null = the full video. */
+        val clip: ClipRange?,
     ) {
         /** The activity whose Flutter UI started this download, while it exists. */
         val owner = WeakReference(owner)
@@ -91,9 +93,10 @@ class DownloadService : Service() {
             quality: String,
             keepCopy: Boolean,
             owner: GrabbitActivity? = null,
+            clip: ClipRange? = null,
         ): String {
             val task =
-                Task(UUID.randomUUID().toString(), url, format, quality, keepCopy, owner)
+                Task(UUID.randomUUID().toString(), url, format, quality, keepCopy, owner, clip)
             tasks[task.id] = task
             order.add(task.id)
             emit(task, force = true)
@@ -307,8 +310,9 @@ class DownloadService : Service() {
             if (task.cancelled) throw YoutubeDL.CanceledException()
             readTitle(task, titleFile)
 
-            val file = resolveOutput(dir, pathFile)
+            var file = resolveOutput(dir, pathFile)
                 ?: throw IllegalStateException("yt-dlp finished without an output file")
+            task.clip?.let { file = cutSection(task, file, it) }
             val mime = Formats.mimeFor(file)
 
             task.state = "processing"
@@ -330,7 +334,8 @@ class DownloadService : Service() {
             runCatching {
                 HistoryStore.add(
                     this, task.title ?: Urls.host(task.url), task.url, file.absolutePath, mime,
-                    task.format,
+                    if (task.clip != null) Clips.outputFormat(task.format) else task.format,
+                    task.clip,
                 )
             }.onFailure { Log.e(TAG, "history write failed", it) }
 
@@ -349,6 +354,17 @@ class DownloadService : Service() {
             reportCancelled(task)
         } catch (e: InterruptedException) {
             reportCancelled(task)
+        } catch (e: Clipper.ClipException) {
+            Log.e(TAG, "cutting the section failed", e)
+            task.state = "error"
+            finishTask(task)
+            val presented = task.owner.get()?.canPresent(task.id) == true
+            emit(task, force = true, notified = !presented, errorCode = "clip_failed",
+                errorMessage = e.message)
+            if (!presented) {
+                notifyFailed(task)
+                tellOwner(task)
+            }
         } catch (e: Throwable) {
             if (task.cancelled) {
                 reportCancelled(task)
@@ -375,6 +391,34 @@ class DownloadService : Service() {
         }
     }
 
+    /**
+     * State "clipping": cuts [range] out of the downloaded [file] and deletes the full
+     * file. Returns the section's file (same folder, range in the name).
+     */
+    private fun cutSection(task: Task, file: File, range: ClipRange): File {
+        if (task.cancelled) throw YoutubeDL.CanceledException()
+        task.state = "clipping"
+        task.progress = 0.0
+        task.eta = -1
+        emit(task, force = true)
+        updateNotification(force = true)
+        val out = File(file.parentFile, Clips.fileName(file.name, range, Clips.outputExtension(task.format)))
+        try {
+            Clipper.clip(
+                this, file, out, range, audioOnly = Formats.isAudio(task.format),
+                cancelled = { task.cancelled },
+            ) { pct ->
+                task.progress = pct.toDouble()
+                emit(task)
+                updateNotification()
+            }
+        } catch (e: Clipper.CancelledException) {
+            throw YoutubeDL.CanceledException()
+        }
+        if (out.canonicalPath != file.canonicalPath) file.delete()
+        return out
+    }
+
     /** One yt-dlp run. No yt-dlp update can start while it is running. */
     private fun download(
         task: Task, dir: File, titleFile: File, pathFile: File, mkvFallback: Boolean,
@@ -399,7 +443,7 @@ class DownloadService : Service() {
                 // Unlike --print these do not switch yt-dlp to quiet/simulate mode.
                 "--print-to-file", "before_dl:%(title)s", titleFile.absolutePath,
                 "--print-to-file", "after_move:%(filepath)s", pathFile.absolutePath,
-            ) + Formats.args(task.format, task.quality, mkvFallback)
+            ) + Formats.args(task.format, task.quality, mkvFallback, forSection = task.clip != null)
         )
         if (!YtdlpUpdate.downloadStarting { task.cancelled }) throw YoutubeDL.CanceledException()
         try {
@@ -555,10 +599,11 @@ class DownloadService : Service() {
             "queued" -> "Waiting…"
             "fetching" -> "Getting video info…"
             "processing" -> "Processing…"
+            "clipping" -> if (task.progress > 0) "Cutting the section ${task.progress.toInt()} %" else "Cutting the section…"
             else -> if (task.progress >= 0) "Downloading ${task.progress.toInt()} %" else "Downloading…"
         }
         val others = ids.size - 1
-        val indeterminate = task.state != "running" || task.progress < 0
+        val indeterminate = (task.state != "running" && task.state != "clipping") || task.progress < 0
         val cancelIntent = PendingIntent.getService(
             this, task.id.hashCode(),
             Intent(this, DownloadService::class.java)

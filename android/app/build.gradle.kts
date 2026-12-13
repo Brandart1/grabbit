@@ -18,6 +18,8 @@ fun signingValue(prop: String, env: String): String? =
 val releaseStoreFile = signingValue("storeFile", "ANDROID_KEYSTORE_PATH")
 
 val youtubedlAndroid = "0.18.1"
+// Same version as video_player_android's ExoPlayer (media3 modules must match).
+val media3 = "1.9.2"
 
 android {
     namespace = "io.github.brandart1.grabbit"
@@ -95,6 +97,10 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:library:$youtubedlAndroid")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid")
     implementation("androidx.core:core-ktx:1.15.0")
+    // Exact section cuts on the device (re-encode), independent of yt-dlp/ffmpeg.
+    implementation("androidx.media3:media3-transformer:$media3")
+    implementation("androidx.media3:media3-effect:$media3")
+    implementation("androidx.media3:media3-common:$media3")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 
     // JVM unit tests (src/test): ./gradlew :app:testDebugUnitTest

@@ -9,6 +9,7 @@ import android.os.Looper
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -95,6 +96,7 @@ abstract class GrabbitActivity : FlutterActivity() {
             when (call.method) {
                 "getShareTask" -> result.success(shareTask())
                 "startDownload" -> startDownload(call, result)
+                "getInfo" -> getInfo(call, result)
                 "cancelDownload" -> {
                     val taskId = call.argument<String>("taskId")
                         ?: return result.error("bad_args", "taskId missing", null)
@@ -145,9 +147,15 @@ abstract class GrabbitActivity : FlutterActivity() {
         val format = call.argument<String>("format") ?: "mp4"
         val quality = call.argument<String>("quality") ?: "best"
         val keepCopy = call.argument<Boolean>("keepCopy") ?: false
+        val clip = try {
+            ClipRange.of(call.argument<Number>("clipStartMs"), call.argument<Number>("clipEndMs"))
+        } catch (e: IllegalArgumentException) {
+            return result.error("bad_args", e.message, null)
+        }
 
         requestStoragePermissionIfNeeded(keepCopy)
-        val taskId = DownloadService.start(this, url, format, quality, keepCopy, owner = this)
+        val taskId =
+            DownloadService.start(this, url, format, quality, keepCopy, owner = this, clip = clip)
         onDownloadStarted(taskId)
         result.success(taskId)
     }
@@ -201,6 +209,54 @@ abstract class GrabbitActivity : FlutterActivity() {
                 val message = generateSequence(e) { it.cause }
                     .mapNotNull { it.message }.firstOrNull() ?: e.javaClass.simpleName
                 main.post { result.error("update_failed", message, null) }
+            }
+        }
+    }
+
+    /** yt-dlp process of the running `getInfo`; a newer call stops it. */
+    @Volatile
+    private var infoProcess: String? = null
+
+    /**
+     * Title, duration, thumbnail and a preview stream for the Grab page (`yt-dlp -J`,
+     * with the same cache as downloads so YouTube's player JS is not fetched again).
+     */
+    private fun getInfo(call: MethodCall, result: MethodChannel.Result) {
+        val url = call.argument<String>("url")?.trim()
+        if (url.isNullOrEmpty()) return result.error("bad_args", "url missing", null)
+        val processId = "info-" + java.util.UUID.randomUUID()
+        infoProcess?.let { old -> Ytdl.io.execute { runCatching { YoutubeDL.getInstance().destroyProcessById(old) } } }
+        infoProcess = processId
+        Ytdl.io.execute {
+            try {
+                Ytdl.ensureInit(this)
+                if (!YtdlpUpdate.downloadStarting { infoProcess != processId }) {
+                    throw YoutubeDL.CanceledException()
+                }
+                val json = try {
+                    val request = YoutubeDLRequest(url).apply {
+                        addCommands(
+                            listOf(
+                                "--no-playlist", "-J", "--no-warnings",
+                                "--socket-timeout", "30",
+                                "--cache-dir", Storage.ytdlpCacheDir(this@GrabbitActivity).absolutePath,
+                            )
+                        )
+                    }
+                    YoutubeDL.getInstance().execute(request, processId).out
+                } finally {
+                    YtdlpUpdate.downloadFinished()
+                }
+                val info = InfoJson.parse(json)
+                main.post { result.success(info) }
+            } catch (e: YoutubeDL.CanceledException) {
+                main.post { result.error("cancelled", "A newer link was asked for", null) }
+            } catch (e: Throwable) {
+                val raw = e.message ?: e.javaClass.simpleName
+                val code = if (infoProcess != processId) "cancelled" else Errors.code(raw)
+                main.post { result.error(code, Errors.details(raw), null) }
+            } finally {
+                if (infoProcess == processId) infoProcess = null
             }
         }
     }
