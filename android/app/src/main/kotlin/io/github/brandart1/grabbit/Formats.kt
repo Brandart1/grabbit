@@ -71,6 +71,41 @@ object Formats {
         }
     }
 
+    /**
+     * yt-dlp arguments to download only [window] of the video (see [Sections]), for a
+     * section that is cut exactly afterwards. Falls back to [args] with forSection when
+     * this fails.
+     *
+     * Video (mp4 and webm, whose sections are MP4 anyway): H.264 first up to the chosen
+     * quality (YouTube has it up to 1080p), so the Transformer's trim optimization can
+     * apply and the phone decodes in hardware; "max" keeps resolution first. HLS (m3u8)
+     * video is preferred: ffmpeg fetches it segment by segment, while YouTube throttles
+     * its single open-ended request for a DASH file to about 1.8× playback speed
+     * (measured: a 60 s 720p section took 15 s over HLS and 40 s over DASH). Formats
+     * whose codec yt-dlp doesn't know (YouTube's IAMF and HLS audio) are avoided first.
+     * The result must be MP4 ([Sections.isExact]), so there is no --remux-video: a WebM
+     * remuxed afterwards would look like MP4 but start early.
+     */
+    fun sectionArgs(format: String, quality: String, window: ClipRange): List<String> {
+        val cap = height(quality)?.let { "[height<=$it]" } ?: ""
+        val select = when (format) {
+            "m4a", "mp3" -> args(format, quality, forSection = true)
+            else -> listOf(
+                "-f",
+                "bv*[vcodec!=none]$cap+ba[acodec!=none]/b[vcodec!=none]$cap/" +
+                    (if (cap.isEmpty()) "bv*+ba/b" else "bv*$cap+ba/b$cap/bv*+ba/b"),
+                "-S",
+                when (quality) {
+                    "max" -> "res,vcodec:h264,fps,proto:m3u8,acodec:aac"
+                    "smallest" -> "+res,vcodec:h264,proto:m3u8,acodec:aac,+size"
+                    else -> "vcodec:h264,res,fps,proto:m3u8,acodec:aac"
+                },
+                "--merge-output-format", "mp4",
+            )
+        }
+        return select + listOf("--download-sections", Sections.spec(window))
+    }
+
     fun mimeFor(file: File): String = when (file.extension.lowercase()) {
         "mp4", "m4v" -> "video/mp4"
         "webm" -> "video/webm"

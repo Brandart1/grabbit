@@ -130,6 +130,66 @@ class FormatsTest {
         }
     }
 
+    private val window = ClipRange(297_000, 323_500)
+
+    @Test
+    fun sectionArgs_alwaysDownloadOnlyTheWindow() {
+        for (f in formats) for (q in qualities) {
+            val args = Formats.sectionArgs(f, q, window)
+            assertEquals("$f/$q", "*297.000-323.500", value(args, "--download-sections"))
+            assertEquals("$f/$q: one -f", 1, args.count { it == "-f" })
+            assertTrue("$f/$q: at most one -S", args.count { it == "-S" } <= 1)
+            // A WebM remuxed to MP4 after the download would look exact but start early.
+            assertFalse("$f/$q", args.contains("--remux-video"))
+        }
+    }
+
+    @Test
+    fun sectionArgs_videoIsMp4WithH264AndHlsFirst() {
+        for (f in listOf("mp4", "webm")) {
+            val best = Formats.sectionArgs(f, "best", window)
+            assertEquals(
+                listOf(
+                    "-f", "bv*[vcodec!=none]+ba[acodec!=none]/b[vcodec!=none]/bv*+ba/b",
+                    "-S", "vcodec:h264,res,fps,proto:m3u8,acodec:aac",
+                    "--merge-output-format", "mp4",
+                    "--download-sections", "*297.000-323.500",
+                ),
+                best,
+            )
+            assertEquals(
+                "bv*[vcodec!=none][height<=720]+ba[acodec!=none]/b[vcodec!=none][height<=720]/" +
+                    "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
+                value(Formats.sectionArgs(f, "720", window), "-f"),
+            )
+            assertEquals(
+                "vcodec:h264,res,fps,proto:m3u8,acodec:aac",
+                value(Formats.sectionArgs(f, "1080", window), "-S"),
+            )
+            // Max: resolution first (1440p/4K are VP9/AV1 only and get re-encoded).
+            assertEquals(
+                "res,vcodec:h264,fps,proto:m3u8,acodec:aac",
+                value(Formats.sectionArgs(f, "max", window), "-S"),
+            )
+            assertEquals(
+                "+res,vcodec:h264,proto:m3u8,acodec:aac,+size",
+                value(Formats.sectionArgs(f, "smallest", window), "-S"),
+            )
+            assertEquals("mp4", value(Formats.sectionArgs(f, "max", window), "--merge-output-format"))
+        }
+    }
+
+    @Test
+    fun sectionArgs_audioSelectsLikeTheFullSectionDownload() {
+        for (f in listOf("m4a", "mp3")) for (q in qualities) {
+            assertEquals(
+                Formats.args(f, q, forSection = true) +
+                    listOf("--download-sections", "*297.000-323.500"),
+                Formats.sectionArgs(f, q, window),
+            )
+        }
+    }
+
     @Test
     fun unknownValuesBehaveLikeMp4Best() {
         assertEquals(Formats.args("mp4", "best"), Formats.args("mov", "weird"))
