@@ -128,6 +128,17 @@ object HistoryJson {
         encode(parse(json).filter { it.optString("path") != path })
 
     fun normalize(json: String?): String = encode(parse(json))
+
+    /** The entry of the file [path] (its first file), or null. */
+    fun find(json: String?, path: String): JSONObject? = parse(json).firstOrNull { it.optString("path") == path }
+
+    /** The section an entry holds, null for a full video. */
+    fun clipOf(entry: JSONObject): ClipRange? {
+        if (!entry.has("clipStartMs") || !entry.has("clipEndMs")) return null
+        val start = entry.optLong("clipStartMs", -1)
+        val end = entry.optLong("clipEndMs", -1)
+        return if (start >= 0 && end > start) ClipRange(start, end) else null
+    }
 }
 
 /**
@@ -166,6 +177,9 @@ object HistoryStore {
         val entry = HistoryJson.entry(title, url, path, mimeType, format, date, clip, files, thumbnail, facts, quality)
         prefs(context).edit().putString(KEY, HistoryJson.add(json(context), entry)).apply()
     }
+
+    @Synchronized
+    fun find(context: Context, path: String): JSONObject? = HistoryJson.find(json(context), path)
 
     @Synchronized
     fun remove(context: Context, path: String): String {

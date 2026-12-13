@@ -115,6 +115,146 @@ object SmallCopy {
         return Plan(true, side, videoBps, audio, estimated, estimated <= targetBytes)
     }
 
+    // ---- re-download instead of re-encode ------------------------------------------------
+
+    /**
+     * Sites whose videos are fetched again in a size that fits instead of being
+     * re-encoded (much faster for long videos: a 1 h 4K VP9 original took ages through
+     * the Transformer). Picture posts are never offered a smaller copy.
+     */
+    fun canRedownload(url: String?): Boolean {
+        if (url.isNullOrBlank() || !url.startsWith("http")) return false
+        return LinkKind.of(url) in setOf(LinkKind.YOUTUBE, LinkKind.TIKTOK, LinkKind.INSTAGRAM_REEL, LinkKind.INSTAGRAM_POST)
+    }
+
+    /** One format of yt-dlp's info JSON, as far as the choice needs it. */
+    data class Fmt(
+        val id: String,
+        val vcodec: String,
+        val acodec: String,
+        val width: Int,
+        val height: Int,
+        /** kbit/s, 0 = unknown. */
+        val tbr: Double,
+        /** Exact or approximate bytes of the whole video, 0 = unknown. */
+        val filesize: Long,
+        val protocol: String,
+    ) {
+        val isHls get() = protocol.startsWith("m3u8")
+        val shortSide get() = if (width > 0 && height > 0) minOf(width, height) else maxOf(width, height)
+        val isH264 get() = vcodec.startsWith("avc1") || vcodec.startsWith("h264")
+        val hasVideo get() = vcodec.isNotEmpty() && vcodec != "none"
+        val isAac get() = acodec.startsWith("mp4a") || acodec == "aac"
+        val hasAudio get() = acodec.isNotEmpty() && acodec != "none"
+
+        /** Bytes for [seconds] of the video ([wholeSeconds] = its length; the file size only counts for the whole). */
+        fun bytesFor(seconds: Double, wholeSeconds: Double): Long? = when {
+            filesize > 0 && wholeSeconds > 0 -> (filesize * (seconds / wholeSeconds)).toLong()
+            tbr > 0 && seconds > 0 -> (tbr * 1000 / 8 * seconds).toLong()
+            else -> null
+        }
+    }
+
+    /** The formats and length (seconds, 0 unknown) of a yt-dlp info JSON. */
+    fun formatsOf(json: String): Pair<List<Fmt>, Double> {
+        val info = org.json.JSONObject(json)
+        val list = info.optJSONArray("formats") ?: org.json.JSONArray()
+        fun num(o: org.json.JSONObject, k: String): Double = o.optDouble(k, 0.0).takeIf { !it.isNaN() } ?: 0.0
+        val formats = (0 until list.length()).mapNotNull { list.optJSONObject(it) }.map { f ->
+            Fmt(
+                id = f.optString("format_id"),
+                vcodec = f.optString("vcodec", "none").let { if (it == "null") "none" else it },
+                acodec = f.optString("acodec", "none").let { if (it == "null") "none" else it },
+                width = f.optInt("width"),
+                height = f.optInt("height"),
+                tbr = num(f, "tbr"),
+                filesize = num(f, "filesize").toLong().takeIf { it > 0 } ?: num(f, "filesize_approx").toLong(),
+                protocol = f.optString("protocol"),
+            )
+        }.filter { it.id.isNotEmpty() }
+        return formats to num(info, "duration")
+    }
+
+    /** What to download for the copy. */
+    data class Pick(
+        /** yt-dlp format ids, e.g. "136+140". */
+        val formatIds: String,
+        val shortSide: Int,
+        val estimatedBytes: Long,
+        /** False: nothing fits the target; this is the smallest sensible quality (≈ 360p). */
+        val fits: Boolean,
+    )
+
+    /** Below this the copy gets too blurry to bother; a long video is rather sent larger. */
+    const val MIN_SHORT_SIDE = 360
+
+    /**
+     * The best H.264 + AAC version of a video that fits [targetBytes] for [seconds] of it
+     * (the whole video or a section; [wholeSeconds] = its length): highest resolution
+     * (≤ 1080p short side, like [plan]) whose estimate (file size, else bitrate × time)
+     * stays within [OVERHEAD] of the target; at equal resolution the larger estimate
+     * (better bitrate). Video and sound may be one format or two. [hlsOnly]: only HLS
+     * video-only + HLS audio ([HlsSection] for sections). Nothing fits → the smallest
+     * estimate at the lowest resolution ≥ [MIN_SHORT_SIDE], `fits = false`; below that
+     * only when the video has nothing higher. Null when
+     * there is no H.264 + AAC at all (or no size can be estimated).
+     */
+    fun pickFormats(
+        formats: List<Fmt>, seconds: Double, wholeSeconds: Double, targetBytes: Long, hlsOnly: Boolean,
+    ): Pick? {
+        if (seconds <= 0) return null
+        val audios = formats.filter { !it.hasVideo && it.isAac && (!hlsOnly || it.isHls) }
+        val videos = formats.filter { it.hasVideo && it.isH264 && it.shortSide in 1..1080 && (!hlsOnly || it.isHls) }
+        val combos = mutableListOf<Pick>()
+        for (v in videos) {
+            val vBytes = v.bytesFor(seconds, wholeSeconds) ?: continue
+            if (v.hasAudio) {
+                if (!v.isAac || hlsOnly) continue
+                combos += Pick(v.id, v.shortSide, vBytes, true)
+            } else {
+                for (a in audios) {
+                    val aBytes = a.bytesFor(seconds, wholeSeconds) ?: continue
+                    combos += Pick("${v.id}+${a.id}", v.shortSide, vBytes + aBytes, true)
+                }
+            }
+        }
+        if (combos.isEmpty()) return null
+        val budget = (targetBytes * OVERHEAD).toLong()
+        // Never below 360p while there is 360p or more (144p "fits" an hour, but is useless).
+        val usable = combos.filter { it.shortSide >= MIN_SHORT_SIDE }.ifEmpty { combos }
+        val fitting = usable.filter { it.estimatedBytes <= budget }
+        if (fitting.isNotEmpty()) {
+            return fitting.maxWith(compareBy<Pick> { it.shortSide }.thenBy { it.estimatedBytes })
+        }
+        val side = usable.minOf { it.shortSide }
+        val fallback = usable.filter { it.shortSide == side }.minBy { it.estimatedBytes }
+        return fallback.copy(fits = false)
+    }
+
+    /**
+     * TikTok: the Worker's MP4 with sound (H.264 first) that fits for [seconds] of the
+     * video ([wholeSeconds] long; the whole file is downloaded, a section cut after, so
+     * the estimate is proportional), highest resolution ≤ 1080p; nothing fits → the
+     * smallest. Null when there are none.
+     */
+    fun pickTikTok(formats: List<TikTok.Format>, seconds: Double, wholeSeconds: Double, targetBytes: Long): Pair<TikTok.Format, Boolean>? {
+        val withSound = formats.filter { it.hasAudio && it.shortSide <= 1080 }
+        val candidates = withSound.filter { it.isH264 }.ifEmpty { withSound }
+        if (candidates.isEmpty()) return null
+        fun estimate(f: TikTok.Format): Long = when {
+            f.size > 0 && wholeSeconds > 0 && seconds > 0 -> (f.size * (seconds / wholeSeconds).coerceAtMost(1.0)).toLong()
+            f.size > 0 -> f.size
+            f.bitrate > 0 && seconds > 0 -> (f.bitrate / 8.0 * seconds).toLong()
+            else -> Long.MAX_VALUE
+        }
+        val budget = (targetBytes * OVERHEAD).toLong()
+        val fitting = candidates.filter { estimate(it) <= budget }
+        if (fitting.isNotEmpty()) {
+            return fitting.maxWith(compareBy<TikTok.Format> { it.shortSide }.thenBy { estimate(it) }) to true
+        }
+        return candidates.minBy { estimate(it) } to false
+    }
+
     /** Where the copy of [original] is kept: next to it, `<name>_small.mp4`. */
     fun outputFor(original: File): File = File(original.parentFile, "${original.nameWithoutExtension}_small.mp4")
 

@@ -117,4 +117,128 @@ class SmallCopyTest {
             dir.deleteRecursively()
         }
     }
+
+    // ---- re-download instead of re-encode ----------------------------------------------
+
+    /** A made-up YouTube-like info JSON: DASH H.264 (exact sizes), VP9, HLS H.264, AAC audio. */
+    private fun info(durationSec: Int): String {
+        val d = durationSec.toDouble()
+        fun dash(id: String, h: Int, kbps: Int, codec: String = "avc1.4d401f") =
+            """{"format_id":"$id","vcodec":"$codec","acodec":"none","width":${h * 16 / 9},"height":$h,"tbr":$kbps,"filesize":${(kbps * 125 * d).toLong()},"protocol":"https"}"""
+        fun hls(id: String, h: Int, kbps: Int) =
+            """{"format_id":"$id","vcodec":"avc1.4d401f","acodec":"none","width":${h * 16 / 9},"height":$h,"tbr":$kbps,"protocol":"m3u8_native"}"""
+        val formats = listOf(
+            """{"format_id":"sb0","vcodec":"none","acodec":"none","protocol":"mhtml"}""",
+            """{"format_id":"139","vcodec":"none","acodec":"mp4a.40.5","tbr":48,"filesize":${(48 * 125 * d).toLong()},"protocol":"https"}""",
+            """{"format_id":"140","vcodec":"none","acodec":"mp4a.40.2","tbr":129,"filesize":${(129 * 125 * d).toLong()},"protocol":"https"}""",
+            """{"format_id":"251","vcodec":"none","acodec":"opus","tbr":140,"protocol":"https"}""",
+            """{"format_id":"233","vcodec":"none","acodec":"mp4a.40.5","tbr":48,"protocol":"m3u8_native"}""",
+            """{"format_id":"234","vcodec":"none","acodec":"mp4a.40.2","tbr":128,"protocol":"m3u8_native"}""",
+            dash("160", 144, 80), dash("134", 360, 300), dash("135", 480, 600),
+            dash("136", 720, 1200), dash("137", 1080, 2500), dash("313", 2160, 18000, "vp09.00.51.08"),
+            dash("616", 1080, 5000, "vp09.00.40.08"),
+            hls("230", 360, 700), hls("231", 480, 1100), hls("232", 720, 2000), hls("270", 1080, 4500),
+            """{"format_id":"18","vcodec":"avc1.42001E","acodec":"mp4a.40.2","width":640,"height":360,"tbr":500,"protocol":"https"}""",
+        )
+        return """{"id":"abc","title":"T","duration":$durationSec,"formats":[${formats.joinToString(",")}]}"""
+    }
+
+    private fun pick(durationSec: Int, seconds: Double = durationSec.toDouble(), hlsOnly: Boolean = false): SmallCopy.Pick? {
+        val (formats, duration) = SmallCopy.formatsOf(info(durationSec))
+        assertEquals(durationSec.toDouble(), duration, 0.0)
+        return SmallCopy.pickFormats(formats, seconds, duration, target, hlsOnly)
+    }
+
+    @Test
+    fun shortVideoGets1080pH264WithGoodSound() {
+        // 4 min: 1080p H.264 (2.5 Mbps) + 129 kbps AAC ≈ 79 MB fits; VP9 and 4K never.
+        val p = pick(240)!!
+        assertEquals("137+140", p.formatIds)
+        assertEquals(1080, p.shortSide)
+        assertTrue(p.fits)
+        assertTrue(p.estimatedBytes in 70_000_000..95_000_000)
+    }
+
+    @Test
+    fun longerVideoStepsDown() {
+        // 10 min: 1080p would be ~197 MB; 720p (1.2 Mbps) + 129 kbps ≈ 100 MB is over the budget too → 720p with 48 kbps sound.
+        val p = pick(600)!!
+        assertEquals(720, p.shortSide)
+        assertTrue(p.fits)
+        assertTrue(p.estimatedBytes <= target * SmallCopy.OVERHEAD)
+        assertEquals("136+139", p.formatIds)
+    }
+
+    @Test
+    fun anHourIsTooLongSo360pAndATellingFlag() {
+        val p = pick(3600)!!
+        assertFalse(p.fits)
+        assertEquals(360, p.shortSide)
+        // The smallest 360p: the combined format 18 (500 kbps) vs 134+139 (348 kbps).
+        assertEquals("134+139", p.formatIds)
+        assertTrue(p.estimatedBytes > target)
+    }
+
+    @Test
+    fun sectionsUseTheSectionLengthAndHlsOnly() {
+        // 3 min of a 1 h video, HLS only (own section path): 1080p HLS 4.5 Mbps + 128 kbps ≈ 104 MB is over,
+        // 720p HLS 2 Mbps + 128 kbps ≈ 48 MB fits.
+        val p = pick(3600, seconds = 180.0, hlsOnly = true)!!
+        assertEquals("232+234", p.formatIds)
+        assertTrue(p.fits)
+        // Without HLS only, the DASH sizes are scaled to the section: 1080p DASH (2.5 Mbps) fits.
+        assertEquals("137+140", pick(3600, seconds = 180.0)!!.formatIds)
+    }
+
+    @Test
+    fun nothingUsable() {
+        val vp9Only = SmallCopy.formatsOf(
+            """{"duration":60,"formats":[{"format_id":"1","vcodec":"vp9","acodec":"opus","height":720,"width":1280,"tbr":900,"protocol":"https"}]}""",
+        ).first
+        assertEquals(null, SmallCopy.pickFormats(vp9Only, 60.0, 60.0, target, false))
+        assertEquals(null, SmallCopy.pickFormats(emptyList(), 60.0, 60.0, target, false))
+        assertEquals(null, pick(60, seconds = 0.0))
+    }
+
+    @Test
+    fun tiktokPick() {
+        fun f(h: Int, size: Long, codec: String = "h264", audio: Boolean = true) =
+            TikTok.Format("https://v.example/$h", emptyList(), emptyMap(), h * 9 / 16, h, codec, 0, size, hasAudio = audio)
+        val formats = listOf(f(1920, 250_000_000, "h265"), f(1280, 150_000_000), f(1024, 80_000_000), f(854, 40_000_000))
+        // H.264 only while there is H.264 (the H.265 1080p is skipped); 720p (150 MB) is over, 576p fits.
+        val (best, fits) = SmallCopy.pickTikTok(formats, 600.0, 600.0, target)!!
+        assertTrue(fits)
+        assertEquals(576, best.shortSide) // 1024 high → 576 wide
+        // A 1-minute section of the 10-minute video: the 720p file scales to 15 MB.
+        assertEquals(720, SmallCopy.pickTikTok(formats, 60.0, 600.0, target)!!.first.shortSide)
+        // Nothing fits → the smallest.
+        val (small, ok) = SmallCopy.pickTikTok(listOf(f(1280, 900_000_000), f(854, 400_000_000)), 600.0, 600.0, target)!!
+        assertFalse(ok)
+        assertEquals(480, small.shortSide)
+        assertEquals(null, SmallCopy.pickTikTok(listOf(f(1280, 1, audio = false)), 60.0, 60.0, target))
+    }
+
+    @Test
+    fun whichLinksAreFetchedAgain() {
+        assertTrue(SmallCopy.canRedownload("https://www.youtube.com/watch?v=abc"))
+        assertTrue(SmallCopy.canRedownload("https://youtu.be/abc"))
+        assertTrue(SmallCopy.canRedownload("https://www.tiktok.com/@a/video/1"))
+        assertTrue(SmallCopy.canRedownload("https://www.instagram.com/reel/abc/"))
+        assertFalse(SmallCopy.canRedownload("https://vimeo.com/1"))
+        assertFalse(SmallCopy.canRedownload(""))
+        assertFalse(SmallCopy.canRedownload(null))
+    }
+
+    @Test
+    fun historyLookupForTheLink() {
+        val e = HistoryJson.entry("T", "https://youtu.be/abc", "/d/a.mp4", "video/mp4", "mp4", "2026-12-13T10:00:00.000",
+            clip = ClipRange(60_000, 120_000))
+        val json = HistoryJson.add(null, e)
+        val found = HistoryJson.find(json, "/d/a.mp4")!!
+        assertEquals("https://youtu.be/abc", found.getString("url"))
+        assertEquals(ClipRange(60_000, 120_000), HistoryJson.clipOf(found))
+        assertEquals(null, HistoryJson.find(json, "/d/b.mp4"))
+        val full = HistoryJson.entry("T", "u", "/d/b.mp4", "video/mp4", "mp4", "2026-12-13T10:00:00.000")
+        assertEquals(null, HistoryJson.clipOf(full))
+    }
 }
