@@ -18,8 +18,12 @@ object Formats {
     /**
      * Returns yt-dlp command line arguments (option, value, option, ...).
      * [mkvFallback]: second attempt for mp4/max after ffmpeg could not write an MP4.
+     * [forSection]: a section will be cut from the file afterwards; MP3 is then made
+     * with a constant bitrate, so [Mp3Cutter]'s cut has a correct length in players.
      */
-    fun args(format: String, quality: String, mkvFallback: Boolean = false): List<String> {
+    fun args(
+        format: String, quality: String, mkvFallback: Boolean = false, forSection: Boolean = false,
+    ): List<String> {
         val smallest = quality == "smallest"
         val cap = height(quality)?.let { "[height<=$it]" } ?: ""
         return when (format) {
@@ -31,7 +35,8 @@ object Formats {
             "mp3" -> listOf(
                 "-f", "ba/b",
                 "-x", "--audio-format", "mp3",
-                "--audio-quality", if (smallest) "7" else "2",
+                "--audio-quality",
+                if (forSection) (if (smallest) "96K" else "192K") else if (smallest) "7" else "2",
             ) + if (smallest) listOf("-S", "+size,+br") else emptyList()
 
             "webm" -> listOf(

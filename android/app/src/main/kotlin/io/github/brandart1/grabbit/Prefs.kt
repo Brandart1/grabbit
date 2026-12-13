@@ -52,11 +52,16 @@ object FlutterPrefs {
 object HistoryJson {
     const val MAX = 30
 
+    /** [clip]: the section of the video this file holds; null for the full video. */
     fun entry(
         title: String, url: String, path: String, mimeType: String, format: String, date: String,
+        clip: ClipRange? = null,
     ): JSONObject = JSONObject()
         .put("title", title).put("url", url).put("path", path)
         .put("mimeType", mimeType).put("format", format).put("date", date)
+        .apply {
+            if (clip != null) put("clipStartMs", clip.startMs).put("clipEndMs", clip.endMs)
+        }
 
     private fun parse(json: String?): List<JSONObject> = runCatching {
         val array = JSONArray(json ?: "[]")
@@ -103,10 +108,11 @@ object HistoryStore {
     @Synchronized
     fun add(
         context: Context, title: String, url: String, path: String, mimeType: String, format: String,
+        clip: ClipRange? = null,
     ) {
         // Local time without a zone, like Dart's DateTime.now().toIso8601String().
         val date = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US).format(Date())
-        val entry = HistoryJson.entry(title, url, path, mimeType, format, date)
+        val entry = HistoryJson.entry(title, url, path, mimeType, format, date, clip)
         prefs(context).edit().putString(KEY, HistoryJson.add(json(context), entry)).apply()
     }
 

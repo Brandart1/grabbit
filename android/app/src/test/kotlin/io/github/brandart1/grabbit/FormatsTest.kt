@@ -121,6 +121,16 @@ class FormatsTest {
     }
 
     @Test
+    fun mp3ForASectionIsConstantBitrate() {
+        assertEquals("192K", value(Formats.args("mp3", "best", forSection = true), "--audio-quality"))
+        assertEquals("96K", value(Formats.args("mp3", "smallest", forSection = true), "--audio-quality"))
+        // Other formats download the same for a section.
+        for (f in listOf("mp4", "webm", "m4a")) {
+            assertEquals(Formats.args(f, "best"), Formats.args(f, "best", forSection = true))
+        }
+    }
+
+    @Test
     fun unknownValuesBehaveLikeMp4Best() {
         assertEquals(Formats.args("mp4", "best"), Formats.args("mov", "weird"))
     }
