@@ -339,7 +339,7 @@ class HistoryEntry {
     final picture = [
       // Short side, so a portrait 1080×1920 TikTok is "1080p" like a landscape one.
       if (hasVideo) '${width! < height! ? width : height}p',
-      if (videoCodec != null) videoCodec!,
+      ?videoCodec,
     ].join(' ');
     if (picture.isNotEmpty) parts.add(picture);
     if (audioKbps != null && audioKbps! > 0) parts.add('$audioKbps kbps');

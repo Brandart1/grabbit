@@ -90,6 +90,39 @@ void main() {
     expect(dialog, findsNothing);
   });
 
+  testWidgets('a re-download shows its steps and says when a long video stays over 100 MB', (tester) async {
+    final d = await pumpApp(tester);
+    await openFromHistory(tester);
+    d.controller.add(const DownloadEvent(taskId: 's1', state: DownloadState.fetching, job: 'smallCopy'));
+    await tester.pump();
+    expect(find.text('Finding a smaller version…'), findsOneWidget);
+    expect(find.byKey(const Key('small-copy-over')), findsNothing);
+
+    d.controller.add(const DownloadEvent(
+        taskId: 's1', state: DownloadState.running, progress: 10, job: 'smallCopy', overTarget: true, expectedBytes: 156000000));
+    await tester.pump();
+    expect(find.text('Downloading a smaller version… 10 %'), findsOneWidget);
+    expect(find.text('This video is too long for 100 MB: the copy will be about 156 MB (360p).'), findsOneWidget);
+
+    d.controller.add(const DownloadEvent(
+        taskId: 's1', state: DownloadState.done, filePath: '/d/t1/Clip_abc_small.mp4', mimeType: 'video/mp4',
+        overTarget: true, expectedBytes: 156000000));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(d.calls, contains('share:/d/t1/Clip_abc_small.mp4:video/mp4'));
+    expect(dialog, findsNothing);
+    // The note stays visible after the dialog closed.
+    expect(find.text('This video is too long for 100 MB: the copy will be about 156 MB (360p).'), findsOneWidget);
+  });
+
+  test('the over-target event fields are read from the native map', () {
+    final e = DownloadEvent.fromMap({'taskId': 'x', 'state': 'running', 'overTarget': true, 'expectedBytes': 5});
+    expect(e.overTarget, isTrue);
+    expect(e.expectedBytes, 5);
+    final old = DownloadEvent.fromMap({'taskId': 'x', 'state': 'running'});
+    expect(old.overTarget, isFalse);
+  });
+
   testWidgets('Cancel cancels the task; no share', (tester) async {
     final d = await pumpApp(tester);
     await openFromHistory(tester);

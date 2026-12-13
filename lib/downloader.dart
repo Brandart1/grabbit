@@ -46,7 +46,14 @@ class DownloadEvent {
     this.url,
     this.job = 'download',
     this.waiting = false,
+    this.overTarget = false,
+    this.expectedBytes = 0,
   });
+
+  /// Smaller copy fetched again: even the smallest sensible version is bigger than the
+  /// target (a long video); [expectedBytes] is its estimated size.
+  final bool overTarget;
+  final int expectedBytes;
 
   /// Queued behind other downloads (all slots busy), not just about to start.
   final bool waiting;
@@ -102,6 +109,8 @@ class DownloadEvent {
         url: m['url'] as String?,
         job: (m['job'] as String?) ?? 'download',
         waiting: (m['waiting'] as bool?) ?? false,
+        overTarget: (m['overTarget'] as bool?) ?? false,
+        expectedBytes: (m['expectedBytes'] as num?)?.toInt() ?? 0,
       );
 }
 
