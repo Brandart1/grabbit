@@ -113,3 +113,69 @@ test("error cases", () => {
   assert.equal(code(() => resultFromItem(photo, {})), "unsupported");
   assert.equal(code(() => resultFromItem({ id: "3", video: {} }, {})), "unsupported");
 });
+
+const dashFixture = readFileSync(new URL("./fixtures/video-dash.html", import.meta.url), "utf8");
+
+test("short video: all gears have sound, no videoOnly/audio", () => {
+  const r = resultFromItem(itemFromPage(fixture), downloadHeaders(""));
+  assert.equal(r.formats.length, 5);
+  assert.deepEqual(r.videoOnly, []);
+  assert.deepEqual(r.audio, []);
+});
+
+test("longer video: DASH gears go to videoOnly, their sound to audio", () => {
+  const headers = downloadHeaders("tt_chain_token=xyz");
+  const r = resultFromItem(itemFromPage(dashFixture), headers);
+  // formats: only files with sound (what app 2.0.0-alpha.2 reads).
+  assert.deepEqual(r.formats.map((f) => [f.codec, f.height]), [["h264", 1280]]);
+  assert.ok(r.formats[0].url.includes("/example/m/"));
+  assert.equal(r.formats[0].audioId, undefined);
+  assert.deepEqual(r.videoOnly.map((f) => [f.codec, f.width, f.height, f.bitrate, f.size, f.audioId]), [
+    ["h265", 1080, 1920, 1525629, 22304078, "aaaa0000000000000000000000000002"],
+    ["h265", 720, 1280, 550771, 9223517, "aaaa0000000000000000000000000002"],
+    ["h265", 576, 1024, 471769, 7933318, "aaaa0000000000000000000000000001"],
+  ]);
+  const v = r.videoOnly[0];
+  assert.equal(v.ext, "mp4");
+  assert.ok(v.url.includes("/example/d1080/"));
+  assert.equal(v.fallbackUrls.length, 2);
+  assert.equal(v.headers.Cookie, "tt_chain_token=xyz");
+  assert.deepEqual(r.audio.map((a) => [a.id, a.bitrate, a.size, a.ext]), [
+    ["aaaa0000000000000000000000000002", 64869, 1326677, "m4a"],
+    ["aaaa0000000000000000000000000001", 48992, 999647, "m4a"],
+  ]);
+  const a = r.audio[0];
+  assert.ok(a.url.startsWith("https://v16-webapp-prime.tiktok.com/video/tos/example/audio-high/"));
+  assert.deepEqual(a.fallbackUrls.map((u) => new URL(u).hostname), ["v19-webapp-prime.tiktok.com", "www.tiktok.com"]);
+  assert.equal(a.headers.Referer, "https://www.tiktok.com/");
+});
+
+test("videoOnly needs audio; a DASH-only post without sound is unsupported", () => {
+  const item = JSON.parse(JSON.stringify(itemFromPage(dashFixture)));
+  item.video.bitrateAudioInfo = [];
+  const r = resultFromItem(item, downloadHeaders(""));
+  assert.equal(r.formats.length, 1);
+  assert.deepEqual(r.videoOnly, []);
+  item.video.bitrateInfo = item.video.bitrateInfo.filter((b) => b.Format === "dash");
+  delete item.video.playAddr;
+  assert.equal(code(() => resultFromItem(item, {})), "unsupported");
+});
+
+test("DASH-only post with sound: formats empty, videoOnly + audio", () => {
+  const item = JSON.parse(JSON.stringify(itemFromPage(dashFixture)));
+  item.video.bitrateInfo = item.video.bitrateInfo.filter((b) => b.Format === "dash");
+  delete item.video.playAddr;
+  const r = resultFromItem(item, downloadHeaders(""));
+  assert.deepEqual(r.formats, []);
+  assert.equal(r.videoOnly.length, 3);
+  assert.equal(r.audio.length, 2);
+});
+
+test("format from VideoExtra when Format is missing; bad VideoExtra is ignored", () => {
+  const item = JSON.parse(JSON.stringify(itemFromPage(dashFixture)));
+  for (const b of item.video.bitrateInfo) delete b.Format;
+  item.video.bitrateInfo[1].VideoExtra = "{not json";
+  const r = resultFromItem(item, downloadHeaders(""));
+  assert.equal(r.formats.length, 1);
+  assert.equal(r.videoOnly.length, 3);
+});

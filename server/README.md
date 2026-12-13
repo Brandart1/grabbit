@@ -26,10 +26,25 @@ Accepted links: `www.tiktok.com/@user/video/<id>`, `m.tiktok.com/v/<id>.html`,
       "headers": { "User-Agent": "…", "Referer": "https://www.tiktok.com/", "Cookie": "tt_chain_token=…" },
       "width": 720, "height": 1280, "codec": "h264" | "h265" | …, "bitrate": 1175403,
       "size": 1542130, "ext": "mp4" }
+  ],
+  "videoOnly": [
+    { …same fields as formats…, "audioId": "fa28…" }
+  ],
+  "audio": [
+    { "id": "fa28…", "url": "https://…", "fallbackUrls": ["…"], "headers": { … },
+      "bitrate": 64869, "size": 1326677, "ext": "m4a" }
   ]
 }
 ```
-Formats are sorted by height, then bitrate (highest first). Each MP4 has video and AAC audio.
+- `formats`: MP4s with video **and** AAC audio (TikTok's `"Format": "mp4"` gears, or `playAddr` when there are
+  none). App 2.0.0-alpha.2 reads only this list, so it never contains a file without sound.
+- `videoOnly`: TikTok's `"Format": "dash"` gears (longer videos often have their H.265 1080p/720p/540p only like
+  this): fragmented MP4, **video only**. `audioId` (from the gear's `VideoExtra.audio_file_id`) names the matching
+  entry in `audio`, or is null. Empty when there is no `audio`.
+- `audio`: `video.bitrateAudioInfo` (fragmented MP4 with AAC, `id` = its `FileId`). A player/app muxes a
+  `videoOnly` gear with its audio (no re-encode).
+- Each list is sorted best first: formats and videoOnly by height, then bitrate; audio by bitrate. The same
+  headers work for every URL.
 The play URLs expire after some hours and need the returned headers (Cookie included), else TikTok answers 403.
 
 Errors: `{ "error": code, "message": "…" }`

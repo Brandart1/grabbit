@@ -137,22 +137,54 @@ function httpsUrls(list) {
     .filter((u) => typeof u === "string" && u.startsWith("https://"));
 }
 
+/** `VideoExtra` of a bitrateInfo entry: a JSON string, or already an object. */
+function videoExtra(b) {
+  const x = b.VideoExtra;
+  if (x && typeof x === "object") return x;
+  try {
+    const o = JSON.parse(String(x || ""));
+    return o && typeof o === "object" ? o : {};
+  } catch {
+    return {};
+  }
+}
+
+/** DASH gears are fragmented MP4 files with video only; their sound is in bitrateAudioInfo. */
+function isDash(b, extra) {
+  return String(b.Format || extra.format || "").toLowerCase() === "dash";
+}
+
+/** The URLs of a bitrateAudioInfo entry: MainUrl, BackupUrl, FallbackUrl (or a plain list). */
+function audioUrls(list) {
+  if (Array.isArray(list)) return httpsUrls(list);
+  const o = list || {};
+  return httpsUrls([o.MainUrl, o.BackupUrl, o.FallbackUrl]);
+}
+
+// Highest resolution first, then highest bitrate.
+const bigFirst = (a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0);
+
 /**
  * The API response for a TikTok post. [headers] are the request headers the
- * client must send to download each format (User-Agent, Referer, Cookie).
- * Throws ApiError("unsupported") for photo posts and posts without a video.
+ * client must send to download each file (User-Agent, Referer, Cookie).
+ * - `formats`: MP4s with video and sound (what app 2.0.0-alpha.2 reads; keep it that way).
+ * - `videoOnly`: DASH gears (fragmented MP4, video only), same fields plus `audioId`.
+ * - `audio`: the sound for them (fragmented MP4 with AAC), `id` matches `audioId`.
+ * Each list is best first. Throws ApiError("unsupported") for photo posts and posts without a video.
  */
 export function resultFromItem(item, headers) {
   if (item.imagePost) throw new ApiError("unsupported", "Photo posts are not supported");
   const v = item.video || {};
   const formats = [];
+  const videoOnly = [];
   const seen = new Set();
   for (const b of Array.isArray(v.bitrateInfo) ? v.bitrateInfo : []) {
     const p = b.PlayAddr || {};
     const urls = httpsUrls(p.UrlList);
     if (!urls.length || seen.has(urls[0])) continue;
     seen.add(urls[0]);
-    formats.push({
+    const extra = videoExtra(b);
+    const f = {
       url: urls[0],
       fallbackUrls: urls.slice(1),
       headers,
@@ -162,18 +194,44 @@ export function resultFromItem(item, headers) {
       bitrate: toInt(b.Bitrate),
       size: toInt(p.DataSize),
       ext: "mp4",
-    });
+    };
+    if (isDash(b, extra)) {
+      f.audioId = extra.audio_file_id ? String(extra.audio_file_id) : null;
+      videoOnly.push(f);
+    } else {
+      formats.push(f);
+    }
   }
   const play = httpsUrls(v.playAddr)[0];
-  if (!formats.length && play) {
+  if (!formats.length && play && !seen.has(play)) {
     formats.push({
       url: play, fallbackUrls: [], headers, width: toInt(v.width), height: toInt(v.height),
       codec: normalizeCodec(v.codecType), bitrate: toInt(v.bitrate), size: null, ext: "mp4",
     });
   }
-  if (!formats.length) throw new ApiError("unsupported", "This post has no video");
-  // Highest resolution first, then highest bitrate.
-  formats.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+  const audio = [];
+  const seenAudio = new Set();
+  for (const a of Array.isArray(v.bitrateAudioInfo) ? v.bitrateAudioInfo : []) {
+    if (a.MediaType && String(a.MediaType).toLowerCase() !== "audio") continue;
+    const urls = audioUrls(a.UrlList);
+    if (!urls.length || seenAudio.has(urls[0])) continue;
+    seenAudio.add(urls[0]);
+    audio.push({
+      id: a.FileId ? String(a.FileId) : a.FileHash ? String(a.FileHash) : null,
+      url: urls[0],
+      fallbackUrls: urls.slice(1),
+      headers,
+      bitrate: toInt(a.Bitrate),
+      size: toInt(a.AudioDataSize),
+      ext: "m4a",
+    });
+  }
+  // Video-only gears are useless without sound.
+  if (!audio.length) videoOnly.length = 0;
+  if (!formats.length && !videoOnly.length) throw new ApiError("unsupported", "This post has no video");
+  formats.sort(bigFirst);
+  videoOnly.sort(bigFirst);
+  audio.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
   const author = item.author || {};
   return {
     platform: "tiktok",
@@ -183,6 +241,8 @@ export function resultFromItem(item, headers) {
     thumbnail: httpsUrls(v.cover)[0] || httpsUrls(v.originCover)[0] || null,
     uploader: author.uniqueId || author.nickname || null,
     formats,
+    videoOnly,
+    audio,
   };
 }
 
