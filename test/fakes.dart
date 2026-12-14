@@ -68,6 +68,18 @@ class FakeDownloader implements Downloader {
     return history;
   }
 
+  int storageBytes = 0;
+
+  @override
+  Future<String> clearHistory() async {
+    calls.add('clearHistory');
+    storageBytes = 0;
+    return history = '[]';
+  }
+
+  @override
+  Future<int> getStorageBytes() async => storageBytes;
+
   @override
   Future<String> removeHistory(String path) async {
     calls.add('removeHistory:$path');

@@ -742,6 +742,40 @@ class HistoryPage extends StatefulWidget {
 
 class _HistoryPageState extends State<HistoryPage> {
   final Map<String, bool> _exists = {};
+  int? _bytes;
+  List<HistoryEntry>? _sizedFor;
+
+  /// Re-reads the storage in use whenever the history changed.
+  void _measure(List<HistoryEntry> list) {
+    if (identical(list, _sizedFor)) return;
+    _sizedFor = list;
+    widget.state.downloader.getStorageBytes().then((b) {
+      if (mounted && b != _bytes) setState(() => _bytes = b);
+    }).catchError((_) {});
+  }
+
+  Future<bool> _confirm(String title, String text) async =>
+      await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(title),
+          content: Text(text),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Delete')),
+          ],
+        ),
+      ) ??
+      false;
+
+  Future<void> _deleteAll() async {
+    final ok = await _confirm(
+      'Delete all downloads?',
+      "This empties History and deletes every file Grabbit saved. "
+          "Copies in your gallery or Music folder stay.",
+    );
+    if (ok) await widget.state.clearHistory();
+  }
 
   Future<void> _check(List<HistoryEntry> list) async {
     for (final e in list) {
@@ -762,6 +796,7 @@ class _HistoryPageState extends State<HistoryPage> {
         // Recheck on every history change (e.g. a new download).
         _exists.removeWhere((p, _) => !list.any((e) => e.path == p));
         _check(list);
+        _measure(list);
         if (list.isEmpty) {
           return const Center(
             child: Padding(
@@ -772,9 +807,27 @@ class _HistoryPageState extends State<HistoryPage> {
         }
         final t = Theme.of(context);
         return ListView.builder(
-          itemCount: list.length,
-          itemBuilder: (context, i) {
-            final e = list[i];
+          itemCount: list.length + 1,
+          itemBuilder: (context, row) {
+            if (row == 0) {
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 8, 0),
+                child: Row(children: [
+                  Expanded(
+                    child: Text(
+                      _bytes == null ? '' : 'Downloads use ${formatBytes(_bytes!)}. Swipe one left to delete it.',
+                      style: t.textTheme.bodySmall,
+                    ),
+                  ),
+                  TextButton(
+                    key: const Key('delete-all'),
+                    onPressed: _deleteAll,
+                    child: const Text('Delete all'),
+                  ),
+                ]),
+              );
+            }
+            final e = list[row - 1];
             final ok = _exists[e.path] ?? true;
             final fmt = e.detailLabel;
             final d = widget.state.downloader;
@@ -786,6 +839,11 @@ class _HistoryPageState extends State<HistoryPage> {
                 alignment: Alignment.centerRight,
                 padding: const EdgeInsets.only(right: 20),
                 child: const Icon(Icons.delete_outline),
+              ),
+              confirmDismiss: (_) => _confirm(
+                e.isMulti ? 'Delete these ${e.files.length} files?' : 'Delete this file?',
+                "It's removed from History and from Grabbit's storage. "
+                    "A copy in your gallery or Music folder stays.",
               ),
               onDismissed: (_) => widget.state.remove(e),
               child: ListTile(

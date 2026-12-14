@@ -48,6 +48,7 @@ Tag `vX.Y.Z[-alpha.N|-beta]`, X.Y.Z must equal the pubspec version; notes in `.g
 - Released: 0.1.0-alpha.1/2, 1.0.0, 1.0.1, 2.0.0-alpha.1–8, **2.0.0 (2026-12-13, stable, latest)**. pubspec `2.0.0+4`. The next release must bump the version (e.g. `2.0.1+5` or `2.1.0+5`).
 - Phone-tested by the user on alpha.6–alpha.8: sections (fast, exact, Best/Max, from 0:00), TikTok videos/long/short links/slideshows, M4A/MP3, Instagram reels and picture posts, share pop-up, queue incl. restore after a kill, per-kind defaults, copied-link banner, size hint, Smallest/720p full downloads.
 - Not phone-tested in 2.0.0: History quality labels (alpha.8), the cleanup of leftover `_small.mp4` files.
+- Unreleased on main (in `next.md`): deleting from History — swiping an entry deletes its file(s) after a confirm, History shows the storage in use, "Delete all" (`removeHistory`/`clearHistory`/`getStorageBytes`). Not phone-tested.
 - Known minor: the full-download ETA still jumps a little (user: not worth more work).
 - The test Worker `grabbit-probe` was deleted on 2026-12-13; its key file was removed.
 - Feature ideas offered but not chosen yet: GIF/animated WebP from a section, subtitles (SRT), save thumbnail/cover, German translation, Quick Settings tile/widget, YouTube playlists, optional Instagram/TikTok login (cookies), saving a TikTok slideshow's sound.

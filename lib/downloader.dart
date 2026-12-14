@@ -161,8 +161,15 @@ abstract class Downloader {
   /// The history as JSON (see `HistoryEntry.decodeList`), newest first.
   Future<String> getHistory();
 
-  /// Removes the entry of the file at [path]; returns the new history JSON.
+  /// Removes the entry of the file at [path] and deletes its file(s) from the
+  /// app's storage; returns the new history JSON.
   Future<String> removeHistory(String path);
+
+  /// Empties the history and deletes every finished download; returns "[]".
+  Future<String> clearHistory();
+
+  /// Bytes the downloads take up in the app's storage.
+  Future<int> getStorageBytes();
 
   /// A short system toast (visible over the share sheet).
   Future<void> showToast(String message);
@@ -260,6 +267,12 @@ class ChannelDownloader implements Downloader {
   @override
   Future<String> removeHistory(String path) async =>
       (await _method.invokeMethod<String>('removeHistory', {'path': path})) ?? '[]';
+
+  @override
+  Future<String> clearHistory() async => (await _method.invokeMethod<String>('clearHistory')) ?? '[]';
+
+  @override
+  Future<int> getStorageBytes() async => (await _method.invokeMethod<int>('getStorageBytes')) ?? 0;
 
   @override
   Future<void> showToast(String message) =>

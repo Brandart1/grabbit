@@ -149,6 +149,30 @@ object Storage {
         }
     }
 
+    /**
+     * Deletes the files of a History entry and their task folder once it is empty.
+     * Only touches files inside [downloads]; a copy in the gallery / Music stays.
+     */
+    fun deleteFiles(downloads: File, paths: List<String>) {
+        val root = downloads.canonicalFile
+        for (path in paths) {
+            val file = runCatching { File(path).canonicalFile }.getOrNull() ?: continue
+            if (!file.path.startsWith(root.path + File.separator)) continue
+            file.delete()
+            val dir = file.parentFile ?: continue
+            if (dir != root && dir.list()?.isEmpty() == true) dir.delete()
+        }
+    }
+
+    /** Deletes every finished download; folders for which [isActive] is true stay. */
+    fun deleteAll(downloads: File, isActive: (String) -> Boolean) {
+        downloads.listFiles()?.forEach { if (!isActive(it.name)) it.deleteRecursively() }
+    }
+
+    /** Bytes of all files under [downloads]. */
+    fun usedBytes(downloads: File): Long =
+        downloads.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+
     fun deleteOldDownloads(context: Context) {
         val cutoff = System.currentTimeMillis() - MAX_AGE_MS
         deleteLegacySmallCopies(downloadsDir(context))

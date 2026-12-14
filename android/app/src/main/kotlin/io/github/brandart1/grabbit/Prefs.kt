@@ -127,6 +127,14 @@ object HistoryJson {
     fun remove(json: String?, path: String): String =
         encode(parse(json).filter { it.optString("path") != path })
 
+    /** Every file of the entry whose first file is [path] (a post has several). */
+    fun filesOf(json: String?, path: String): List<String> =
+        parse(json).filter { it.optString("path") == path }.flatMap { e ->
+            val files = e.optJSONArray("files")
+            val all = (0 until (files?.length() ?: 0)).mapNotNull { files?.optJSONObject(it)?.optString("path") }
+            (listOf(path) + all).filter { it.isNotEmpty() }.distinct()
+        }.ifEmpty { listOf(path) }
+
     fun normalize(json: String?): String = encode(parse(json))
 }
 
@@ -167,11 +175,21 @@ object HistoryStore {
         prefs(context).edit().putString(KEY, HistoryJson.add(json(context), entry)).apply()
     }
 
+    /** Removes the entry and deletes its files from the app's storage. */
     @Synchronized
     fun remove(context: Context, path: String): String {
+        Storage.deleteFiles(Storage.downloadsDir(context), HistoryJson.filesOf(json(context), path))
         val updated = HistoryJson.remove(json(context), path)
         prefs(context).edit().putString(KEY, updated).apply()
         return updated
+    }
+
+    /** Empties the history and deletes every finished download. */
+    @Synchronized
+    fun clear(context: Context): String {
+        Storage.deleteAll(Storage.downloadsDir(context)) { DownloadService.isActive(it) }
+        prefs(context).edit().putString(KEY, "[]").apply()
+        return "[]"
     }
 }
 

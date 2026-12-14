@@ -118,6 +118,8 @@ abstract class GrabbitActivity : FlutterActivity() {
                         ?: return result.error("bad_args", "path missing", null)
                     result.success(HistoryStore.remove(this, path))
                 }
+                "clearHistory" -> background(result) { HistoryStore.clear(this) }
+                "getStorageBytes" -> background(result) { Storage.usedBytes(Storage.downloadsDir(this)) }
                 "showToast" -> {
                     val message = call.argument<String>("message")
                         ?: return result.error("bad_args", "message missing", null)

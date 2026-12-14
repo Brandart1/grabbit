@@ -101,6 +101,16 @@ class AppState extends ChangeNotifier {
     } catch (_) {}
   }
 
+  /// Empties the history and deletes all downloaded files.
+  Future<void> clearHistory() async {
+    try {
+      history = HistoryEntry.decodeList(await downloader.clearHistory());
+      notifyListeners();
+    } catch (_) {
+      await reloadHistory();
+    }
+  }
+
   /// Silent yt-dlp update at most once per 24 h. The native side keeps the
   /// time (it also updates after downloads), so this never updates twice.
   Future<void> autoUpdateYtDlp() async {

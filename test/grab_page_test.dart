@@ -131,6 +131,48 @@ void main() {
     expect(find.text('Clip'), findsOneWidget);
   });
 
+  testWidgets('History shows the storage in use and Delete all empties it', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final d = FakeDownloader()
+      ..history = historyJson('/d/f.mp4')
+      ..storageBytes = 15000000000;
+    final state = AppState(d, Store(await SharedPreferences.getInstance()));
+    await tester.pumpWidget(GrabbitApp(state: state, updates: const UpdateService.disabled()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('History'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Downloads use 15 GB'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('delete-all')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(d.calls, isNot(contains('clearHistory')));
+    await tester.tap(find.byKey(const Key('delete-all')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(d.calls, contains('clearHistory'));
+    expect(state.history, isEmpty);
+    expect(find.textContaining('Nothing here yet'), findsOneWidget);
+  });
+
+  testWidgets('swiping a History entry asks first, then deletes it', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final d = FakeDownloader()..history = historyJson('/d/f.mp4');
+    final state = AppState(d, Store(await SharedPreferences.getInstance()));
+    await tester.pumpWidget(GrabbitApp(state: state, updates: const UpdateService.disabled()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('History'));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(Dismissible), const Offset(-600, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('Delete this file?'), findsOneWidget);
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(d.calls, contains('removeHistory:/d/f.mp4'));
+    expect(state.history, isEmpty);
+  });
+
   testWidgets('removing a History entry goes through the native store', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final d = FakeDownloader()..history = historyJson('/d/f.mp4');
